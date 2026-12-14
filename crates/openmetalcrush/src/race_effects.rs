@@ -997,6 +997,7 @@ impl RaceEffects {
         let at = [sh.at[0] as f32, sh.at[1] as f32, -sh.at[2] as f32];
         // A spot opened all round (its aim straight down) stands for the point light.
         Some(omc_render::renderer::PoolLight {
+            vehicle: false,
             position: at,
             target: [at[0], at[1] - 1.0, at[2]],
             angle: std::f32::consts::PI,

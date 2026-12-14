@@ -128,6 +128,7 @@ pub struct Keyframed {
     groups: Vec<Group>,
     pipeline: wgpu::ComputePipeline,
     poses: wgpu::Buffer,
+    pose_upload: Vec<u8>,
     time: f64,
     clock: Option<f64>,
     crush: Vec<f64>,
@@ -223,7 +224,8 @@ impl Keyframed {
             })
             .collect::<Vec<_>>();
         let bytes = (data.len() * 16) as u64 + groups.len() as u64 * POSE_STRIDE;
-        Ok(Some(Keyframed { groups, pipeline, poses, time: 0.0, clock: None, crush: Vec::new(), due: false, bytes }))
+        let pose_upload = vec![0; groups.len() * POSE_STRIDE as usize];
+        Ok(Some(Keyframed { groups, pipeline, poses, pose_upload, time: 0.0, clock: None, crush: Vec::new(), due: false, bytes }))
     }
 
     /// The world's clock moves on by `dt` (`updateTrackWorld`: `animationTime += dt`); `clock` the session's race clock
@@ -253,12 +255,12 @@ impl Keyframed {
             }
         }
         if changed {
-            let mut bytes = vec![0u8; self.groups.len() * POSE_STRIDE as usize];
+            let bytes = &mut self.pose_upload;
             for (k, g) in self.groups.iter().enumerate() {
                 let at = k * POSE_STRIDE as usize;
                 bytes[at..at + std::mem::size_of::<PoseGpu>()].copy_from_slice(bytemuck::bytes_of(&g.gpu));
             }
-            q.write_buffer(&self.poses, 0, &bytes);
+            q.write_buffer(&self.poses, 0, bytes);
         }
         self.due = changed;
         changed

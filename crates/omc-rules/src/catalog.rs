@@ -95,6 +95,47 @@ impl Catalog {
     }
 }
 
+/// Custom Patch: normalized parent of the mounted POD's path, not the path of its internal entry.
+/// Empty means a POD in the install root. A subfolder is exact, not recursive.
+pub fn pod_folder(pod: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in pod.trim().split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".") {
+        if part == ".." && parts.last().is_some_and(|p| *p != ".." && !p.ends_with(':')) {
+            parts.pop();
+        } else {
+            parts.push(part);
+        }
+    }
+    parts.pop(); // filename
+    parts.join("\\").to_uppercase()
+}
+
+/// Root first, then unique full relative folder paths in alphabetical order.
+pub fn pod_folders<'a>(pods: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut folders = std::collections::BTreeSet::new();
+    folders.insert(String::new());
+    folders.extend(pods.into_iter().map(pod_folder));
+    folders.into_iter().collect()
+}
+
+#[cfg(test)]
+mod pod_folder_tests {
+    use super::*;
+    #[test]
+    fn exact_folders_with_windows_and_unix_slashes() {
+        assert_eq!(pod_folder("TRUCK.POD"), "");
+        assert_eq!(pod_folder("./TRACK.POD"), "");
+        assert_eq!(pod_folder(r"ADDONS\EVO1\RALLY.POD"), r"ADDONS\EVO1");
+        assert_eq!(pod_folder("addons/evo1/other.pod"), r"ADDONS\EVO1");
+        assert_eq!(pod_folder("ADDONS/EVO1/EXTRA/OTHER.POD"), r"ADDONS\EVO1\EXTRA");
+        assert_eq!(pod_folder("addons/../root.pod"), "");
+        assert_eq!(pod_folder("../outside.pod"), "..");
+        assert_eq!(pod_folders(["ADDONS/EVO1/A.POD", "addons/evo1/B.POD", "ADDONS/MTM2/C.POD"]),
+            vec![String::new(), r"ADDONS\EVO1".to_string(), r"ADDONS\MTM2".to_string()]);
+        assert_eq!(pod_folders(std::iter::empty::<&str>()), vec![String::new()]);
+    }
+}
+
 fn strip_trk(file: &str) -> String {
     if file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".TRK") {
         file[..file.len() - 4].to_string()

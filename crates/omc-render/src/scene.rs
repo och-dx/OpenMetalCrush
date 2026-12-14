@@ -66,6 +66,8 @@ pub struct Material {
     pub double_sided: bool,
     /// A start lamp: its colour follows the countdown.
     pub lamp: Option<StartLamp>,
+    /// The stock 3D cockpit selector: recolour only the selected letter and circle in its original texture.
+    pub gear_selector: bool,
     /// Alpha blended over what is behind, after the solid world, not writing depth (glass, lenses).
     pub blended: bool,
     pub lighting: Lighting,
@@ -144,6 +146,7 @@ impl Default for Material {
             cutout: false,
             double_sided: false,
             lamp: None,
+            gear_selector: false,
             blended: false,
             lighting: Lighting::Unlit,
             depth_bias: false,
@@ -297,6 +300,8 @@ pub struct Beam {
 #[derive(Debug, Clone, Default)]
 pub struct CockpitModel {
     pub cab: SceneMesh,
+    pub lit_cab: SceneMesh,
+    pub lit_needles: [Option<SceneMesh>; 2],
     pub parts: [Option<(SceneMesh, [f64; 3])>; 4],
     pub gear_lamps: [SceneMesh; 6],
     pub shift_light: SceneMesh,

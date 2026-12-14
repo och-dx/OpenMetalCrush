@@ -44,7 +44,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 /// The menus' art, read from the mounted archives once and kept (the `images` cache of OpenMTM2's `ui/frame.js`).
 struct ArtCache {
@@ -416,7 +416,7 @@ impl Game {
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         let panels = self.panels.as_mut().expect("the panels");
         let filtered = panels.settings.look.as_str() != "classic";
-        let (window, renderer) = open_window(&self.args, event_loop, filtered, panels.settings.pipeline_cache, panels.settings.rt_shadows, None)?;
+        let (window, renderer) = open_window(&self.args, event_loop, filtered, panels.settings.pipeline_cache, panels.settings.rt_shadows || panels.settings.rt_vehicle_lights, None)?;
         panels.attach(&window, &renderer);
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -466,6 +466,7 @@ impl Game {
             race_config: &mut self.race_config,
             results: self.results.as_ref(),
             product: (crate::product::NAME, crate::product::VERSION),
+            fullscreen: self.window.as_ref().is_some_and(|w| w.fullscreen().is_some()),
             exe_version: exe.as_deref(),
             preview: None,
             preview_second: None,
@@ -740,6 +741,11 @@ impl Game {
     fn menu_action(&mut self, a: MenuAction, event_loop: &ActiveEventLoop) {
         match a {
             MenuAction::StartRace(req) => self.start_loading(req),
+            MenuAction::ToggleFullscreen => {
+                if let Some(window) = &self.window {
+                    window.set_fullscreen(if window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) });
+                }
+            }
             MenuAction::OpenOptions => {
                 let (Some(panels), Some(window), Some(renderer)) = (self.panels.as_mut(), self.window.as_ref(), self.renderer.as_ref()) else { return };
                 let adapter = renderer.adapter_name().to_string();

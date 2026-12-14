@@ -55,6 +55,7 @@ pub(crate) fn append(frame: &LightsFrame, eye: Vec3, runs: &mut Vec<GlowRun>, ve
 /// The frame's pools as the view's spot lights (three.js `SpotLight(.., decay 0)`, penumbra 0.6).
 pub(crate) fn pools(frame: &LightsFrame) -> impl Iterator<Item = PoolLight> + '_ {
     frame.pools.iter().map(|p| PoolLight {
+        vehicle: false,
         position: scene(p.position).to_array(),
         target: scene(p.target).to_array(),
         angle: p.angle as f32,

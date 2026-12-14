@@ -147,6 +147,11 @@ pub fn build_with(
         cpr_skill: settings.cpr_skill.as_str().to_string(),
     };
     let mut init = session_init(&build, &rules, req.difficulty as i32, &o)?;
+    // Free roam has no race runtime, countdown, lap scoring or finish.
+    if free_roam {
+        init.race = None;
+        init.checkpoint_gates = None;
+    }
     if init.trucks.is_empty() {
         return Err(format!("{} has no start grid.", track.name));
     }

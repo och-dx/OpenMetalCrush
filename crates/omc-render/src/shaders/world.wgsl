@@ -288,13 +288,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let cp3_nt = textureSample(art, art_sampler, in.uv, in.ext.x & 0xffu);
     let cp3_ao = textureSample(art, art_sampler, in.uv, (in.ext.x >> 9u) & 0xffu).r;
 #endif
-    var c = textureSample(art, art_sampler, in.uv, layer) * in.color;
+    let texel = textureSample(art, art_sampler, in.uv, layer);
+    var c = texel * in.color;
     let lamp = (in.flags >> 16u) & 3u;
 #ifdef START_LAMPS
     // "Truck lamps"' gantry (start-lamps.js): glass in a dark housing with a pale rim round each lamp, and a lit lamp
     // hottest at its middle (`totalEmissiveRadiance`, added once the bar is lit).
     var lamp_glow = vec3<f32>(0.0);
-    if lamp != 0u {
+    if lamp == 1u || lamp == 2u {
         let k = lamp - 1u;
         let r = lamp_off(in.lamp_at, in.lamp_facing, lamp_bar(in.lamp_at, k));
         let glass = 1.0 - smoothstep(0.9, 1.0, r);
@@ -514,6 +515,47 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         return vec4<f32>(rgb * (1.0 - f), c.a);
     }
 #endif
+    // Recolour the stock CPD_SHIFT plate itself, plus a small texture-space halo. No separate lamp mesh.
+    // The original 512-square art contains the six dark labels and circles at x=77..237;
+    // the lever slot, fasteners, grey plate and the other five rows are untouched.
+    if lamp == 3u && (in.inst_flags & 2u) != 0u && in.grime.x >= 1u && in.grime.x <= 6u {
+        let gear = in.grime.x;
+        let p = in.uv * 512.0;
+        let row_top = 35.0 + f32(gear - 1u) * 73.8;
+        if p.x >= 65.0 && p.x < 260.0 && p.y >= row_top && p.y < row_top + 73.8 {
+            // sRGB texture sampling is linear. The grey background is about 140/255 sRGB (0.262 linear),
+            // the ink/rim is nearly black. Recover its coverage, including the original antialiased edges.
+            let coverage = clamp((0.250 - texel.r) / 0.235, 0.0, 1.0);
+            // Same palette as omc_rules::hud::gauges::gear_color, converted to linear RGB.
+            var gear_rgb = vec3<f32>(1.0);
+            if gear == 2u {
+                gear_rgb = vec3<f32>(1.0, 0.021219, 0.021219);
+            } else if gear == 3u {
+                gear_rgb = vec3<f32>(0.038204, 1.0, 0.114435);
+            }
+            // Replace the ink's final colour, not its lighting. It stays readable in a dark cab.
+            // Sample two rings around the original printed ink, not the whole selector row.
+            // Explicit LOD is safe in non-uniform flow; the neighbouring rows cannot contribute.
+            var inner = 0.0;
+            var outer = 0.0;
+            for (var k = 0u; k < 8u; k++) {
+                let angle = f32(k) * 0.78539816;
+                let dir = vec2<f32>(cos(angle), sin(angle));
+                let q1 = p + dir * 4.0;
+                let q2 = p + dir * 8.0;
+                if q1.x >= 65.0 && q1.x < 260.0 && q1.y >= row_top && q1.y < row_top + 73.8 {
+                    let ink = textureSampleLevel(art, art_sampler, q1 / 512.0, layer, 0.0).r;
+                    inner += clamp((0.250 - ink) / 0.235, 0.0, 1.0);
+                }
+                if q2.x >= 65.0 && q2.x < 260.0 && q2.y >= row_top && q2.y < row_top + 73.8 {
+                    let ink = textureSampleLevel(art, art_sampler, q2 / 512.0, layer, 0.0).r;
+                    outer += clamp((0.250 - ink) / 0.235, 0.0, 1.0);
+                }
+            }
+            let halo = (inner * 0.035 + outer * 0.012) * (1.0 - coverage);
+            rgb = mix(rgb, gear_rgb, coverage) + gear_rgb * halo;
+        }
+    }
     rgb = tone(rgb);
 #ifdef BACKDROP
 #ifdef VOLUMETRIC

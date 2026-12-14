@@ -15,7 +15,7 @@ use omc_rules::about::{build_kind, resolve_skin};
 use omc_rules::cameras::{short_view_choices, short_views, CAMERA_SYSTEMS};
 use omc_rules::extension_settings::{clamp_number, extension_by_id, json_number, set_extension_setting, settings_for_extension, ExtKind, EXTENSIONS};
 use omc_rules::graphics::{apply_graphics, detect_graphics, GraphicsChoice, Hardware, GRAPHICS_HINT, GRAPHICS_PRESETS, RENDER_SCALES};
-use omc_rules::input::bindings::{code_label, conflict_for, default_keys, merge_bindings, ACTIONS};
+use omc_rules::input::bindings::{code_label, merge_bindings, ACTIONS};
 use omc_rules::input::pad_bindings::{bind_pad_button, merge_pad_bindings, new_press, pad_actions, pad_button_label};
 use omc_rules::options_lists::*;
 use omc_rules::race_setup::{cpu_names, ordinal, CPU_NAMES, CPU_NAME_MAX, START_PLACES};
@@ -180,12 +180,10 @@ impl OptionsPanel {
             return true;
         }
         let mut bindings = merge_bindings(Some(&self.draft.bindings));
-        if let Some(other) = conflict_for(&bindings, code, action) {
-            let mut left: Vec<String> = bindings.keys(other).iter().filter(|c| *c != code).cloned().collect();
-            if left.is_empty() {
-                left = default_keys(other).iter().map(|c| c.to_string()).filter(|c| c != code).collect();
+        for (&other, keys) in &mut bindings.0 {
+            if other != action {
+                keys.retain(|c| c != code);
             }
-            bindings.0.insert(other, left);
         }
         bindings.0.insert(action, vec![code.to_string()]);
         self.draft.bindings = bindings.0.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
@@ -326,6 +324,8 @@ impl OptionsPanel {
                 .response
                 .on_hover_text(t.s(physics_model(s.physics.as_str()).note));
         });
+        toggle(ui, &t.s("Enable MTM Handbrake"), &mut s.mtm_handbrake, Some(&t.s("MTM physics only; from the next race")));
+        toggle(ui, &t.s("Enable MTM Physics Enhancements"), &mut s.mtm_physics_enhancements, Some(&t.s("MTM launch torque and enhanced wheelspin; bug fixes remain enabled; from the next race")));
         toggle(ui, &t.s("Automatic gears"), &mut s.auto_shift, None);
         if toggle(ui, &t.s("Crash damage"), &mut s.crash_damage, Some(&t.s("Trucks dent where they are hit"))) && !s.crash_damage {
             // Wheels damage goes with it.
@@ -478,6 +478,10 @@ impl OptionsPanel {
         toggle_enabled(ui, &t.s("Ray-traced global illumination"), &mut self.draft.rt_gi, rt_card && self.draft.rt_shadows, Some(&gi_hint));
         let reflect_hint = t.s("With Ray-traced shadows: glossy paint, shiny Community Patch 3 materials and rain puddles mirror the trucks and the world around them, not only the sky. Not in OpenMTM2. From the next race");
         toggle_enabled(ui, &t.s("Ray-traced reflections"), &mut self.draft.rt_reflections, rt_card && self.draft.rt_shadows, Some(&reflect_hint));
+        let vehicle_hint = t.s("Hard ray-traced shadows from vehicle headlights, rear lights and reverse lights. Independent of sun shadows; needs Smooth textures and active vehicle lights. From the next race (restart if ray tracing was not enabled at startup)");
+        if toggle_enabled(ui, &t.s("Ray-traced vehicle lights"), &mut self.draft.rt_vehicle_lights, rt_card, Some(&vehicle_hint)) && self.draft.rt_vehicle_lights && !rt_now {
+            self.alert = Some(t.s("Restart the game to use ray-traced vehicle lights"));
+        }
     }
 
     fn sound(&mut self, ui: &mut Ui, t: &Tr) {
@@ -505,7 +509,7 @@ impl OptionsPanel {
             muted(ui, &t.s(&self.note));
             let bindings = merge_bindings(Some(&self.draft.bindings));
             for action in ACTIONS {
-                let text = if self.listening == Some(action.id) { "...".to_string() } else { bindings.keys(action.id).iter().map(|c| code_label(c)).collect::<Vec<_>>().join(" / ") };
+                let text = if self.listening == Some(action.id) { "...".to_string() } else if bindings.keys(action.id).is_empty() { t.s("Unassigned") } else { bindings.keys(action.id).iter().map(|c| code_label(c)).collect::<Vec<_>>().join(" / ") };
                 let picked = row(ui, &t.s(action.label), None, |ui| ui.selectable_label(self.listening == Some(action.id), text).clicked());
                 if picked {
                     self.listening = Some(action.id);
@@ -724,7 +728,6 @@ impl OptionsPanel {
             }
             3 => {
                 toggle(ui, &t.s("3D cockpit"), &mut s.cockpit3d, h("Community Patch 4's 3D cockpit in the cockpit view, where the install has its cockpit.pod: a modelled cab with moving needles, wheel and shifter, gear lamps and a rear-view mirror. A truck gets it if its TRK names a cockpit or its instrument cluster is powerbig or richford; the others keep the 2D cockpit. From the next race").as_deref());
-                toggle(ui, &t.s("Smooth cockpit look"), &mut s.cockpit_look, h("Community Patch 4's smooth cockpit look: in the 3D cockpit a gamepad's right stick looks round the cab, up to 150 degrees to each side and 35 up or down, and the view eases back ahead when it is let go").as_deref());
                 choose(ui, "opt-cp4-coll", &t.s("CP4 collisions"), &mut s.cp4_collision, &[(Cp4Collision::Triangles, t.s("Triangles")), (Cp4Collision::Classic, t.s("Classic boxes"))], h("Under the CommPatch4 physics: props meet the trucks by their own shapes, as Community Patch 4 does, or by the boxes round them, as Monster Truck Madness 2 does. From the next race").as_deref());
                 toggle(ui, &t.s("CP4 substeps offline"), &mut s.cp4_substeps_offline, h("Under the CommPatch4 physics: each 40 ms tick runs as four 10 ms steps offline too, as Community Patch 4 always does online. From the next race").as_deref());
                 toggle(ui, &t.s("Roofed arenas lit as outdoors"), &mut s.cp4_shadow_shells, h("Community Patch 4 beta 0.53's outside light: with Smooth textures, while the camera is inside a big roofed building (500 ft or more across, its roof covering 70% of it), the building casts no sun shadow, so the trucks and the floor under it are lit as in the open. The building is still drawn. From the next race").as_deref());
@@ -1326,6 +1329,11 @@ mod tests {
         assert_eq!(now.keys("brake"), [accelerate[0].clone()]);
         assert!(!now.keys("accelerate").contains(&accelerate[0]));
         assert!(!now.keys("accelerate").is_empty());
+        panel.listening = Some("brake");
+        assert!(panel.capture_key("KeyB"));
+        let now = merge_bindings(Some(&panel.draft.bindings));
+        assert!(now.keys("handbrake").is_empty());
+        assert_eq!(now.keys("brake"), ["KeyB"]);
         assert!(panel.unsaved());
         panel.listening = Some("left");
         assert!(panel.capture_key("Escape"));

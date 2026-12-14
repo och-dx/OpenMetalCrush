@@ -281,6 +281,15 @@ mod tests {
             (crate::ground::GROUND, &["GROUND_SNOW", "GROUND_WEATHER", "BOXES"]),
             (crate::ground::CONTACT, &[]),
             (crate::ground::CONTACT, &["VOLUMETRIC"]),
+            // Vehicle lights use the same solid geometry but are independent of the sun and hit-table effects.
+            (WORLD, &["POOLS", "RT_VEHICLE_LIGHTS"]),
+            (WORLD, &["WORLD_COPIES", "POOLS", "RT_VEHICLE_LIGHTS", "NATURAL_LIGHT", "CP3"]),
+            (WORLD, &["POOLS", "RT_VEHICLE_LIGHTS", "RT_SHADOWS"]),
+            (WORLD, &["NATURAL_LIGHT", "POOLS", "RT_VEHICLE_LIGHTS", "RT_SHADOWS", "RT_AO", "RT_HIT", "RT_GI", "RT_REFLECT"]),
+            (crate::ground::GROUND, &["POOLS", "RT_VEHICLE_LIGHTS"]),
+            (crate::ground::GROUND, &["POOLS", "RT_VEHICLE_LIGHTS", "NATURAL_LIGHT", "BOXES"]),
+            (crate::ground::GROUND, &["POOLS", "RT_VEHICLE_LIGHTS", "NATURAL_LIGHT", "RT_SHADOWS", "RT_AO", "RT_HIT", "RT_GI", "RT_REFLECT"]),
+            (crate::ground::GROUND, &["NATURAL_LIGHT", "POOLS", "RT_VEHICLE_LIGHTS", "RT_SHADOWS"]),
             // OMC's ray-traced shadows (view.wgsl `RT_SHADOWS`), in every shader that reads the sun's shadow.
             (WORLD, &["WORLD_COPIES", "RT_SHADOWS"]),
             (WORLD, &["NATURAL_LIGHT", "GLOSS", "POOLS", "VOLUMETRIC", "CP3", "RT_SHADOWS"]),

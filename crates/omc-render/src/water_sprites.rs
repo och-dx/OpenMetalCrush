@@ -55,6 +55,8 @@ pub struct WaterSprites {
     blobs_on: bool,
     rings_on: bool,
     spray: Vec<Blob>,
+    sprite_upload: Vec<Sprite>,
+    new_rings: Vec<[f64; 3]>,
     rings: Vec<([f64; 3], f64)>,
     previous: Vec<Option<[f64; 3]>>,
     last_spawn: Vec<f64>,
@@ -116,7 +118,7 @@ impl WaterSprites {
             cache: crate::pipeline_cache::get(d),
         });
         let buffer = d.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("water sprites"), contents: &vec![0u8; (BLOBS + RIPPLES) * 32], usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
-        Ok(WaterSprites { pipeline, group, buffer, blobs_on, rings_on: rings_on && ripple.is_some(), spray: Vec::new(), rings: Vec::new(), previous: Vec::new(), last_spawn: Vec::new(), wheel: 0, seed: 0x2545_f491_4f6c_dd1d, count: 0 })
+        Ok(WaterSprites { pipeline, group, buffer, blobs_on, rings_on: rings_on && ripple.is_some(), spray: Vec::new(), sprite_upload: Vec::new(), new_rings: Vec::new(), rings: Vec::new(), previous: Vec::new(), last_spawn: Vec::new(), wheel: 0, seed: 0x2545_f491_4f6c_dd1d, count: 0 })
     }
 
     fn random(&mut self) -> f64 {
@@ -178,7 +180,8 @@ impl WaterSprites {
             }
         }
         // Blobs fly; one that falls to the water leaves a ripple.
-        let mut new_rings = Vec::new();
+        self.new_rings.clear();
+        let new_rings = &mut self.new_rings;
         // A blob not over the water falls back to the ground under it where it is now (`ground(p.x, p.z)`).
         if let Some(g) = ground {
             for p in &mut self.spray {
@@ -203,7 +206,7 @@ impl WaterSprites {
             p.life > 0.0
         });
         if self.rings_on {
-            for r in new_rings {
+            for r in new_rings.drain(..) {
                 if self.rings.len() < RIPPLES {
                     self.rings.push((r, 0.0));
                 }
@@ -213,7 +216,8 @@ impl WaterSprites {
             r.1 += dt;
         }
         self.rings.retain(|r| r.1 < RIPPLE_LIFE);
-        let mut out: Vec<Sprite> = Vec::new();
+        self.sprite_upload.clear();
+        let out = &mut self.sprite_upload;
         if self.blobs_on {
             for p in &self.spray {
                 let size = (1.4 + (BLOB_LIFE - p.life) * 0.7) as f32;
@@ -227,7 +231,7 @@ impl WaterSprites {
         }
         self.count = out.len() as u32;
         if !out.is_empty() {
-            q.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&out));
+            q.write_buffer(&self.buffer, 0, bytemuck::cast_slice(out));
         }
     }
 

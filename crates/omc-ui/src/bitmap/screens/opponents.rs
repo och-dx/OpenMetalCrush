@@ -22,6 +22,7 @@ pub struct Opponents {
     full: usize,
     player: String,
     filter: String,
+    pod_folder: String,
     avail_at: Option<usize>,
     sel_at: Option<usize>,
     /// A team mode's id, its picker and the picks being made (by `PLAYER_PICK` or a truck's file).
@@ -38,7 +39,7 @@ pub enum Closed {
 
 impl Opponents {
     pub fn new(initial: Vec<String>, spectator: bool, full: usize, player: String) -> Opponents {
-        Opponents { before: (initial.clone(), spectator), selected: initial, spectator, full, player, filter: String::new(), avail_at: None, sel_at: None, team: None, teams_top: 0 }
+        Opponents { before: (initial.clone(), spectator), selected: initial, spectator, full, player, filter: String::new(), pod_folder: String::new(), avail_at: None, sel_at: None, team: None, teams_top: 0 }
     }
 
     /// The team mode's picks (`team`: `{ id, picker }` and the stored picks).
@@ -150,23 +151,30 @@ impl Opponents {
         ui.text(FontKind::DialogTitle, r[0] + 14.0, r[1] + 8.0, &ctx.tr("Computer Opponents"), colors::WHITE);
         let shown: Vec<(String, String)> = ctx.trucks_shown().iter().map(|t| (t.file.clone(), t.name.clone())).collect();
         let name_of = |f: &str| shown.iter().find(|t| t.0 == f).map(|t| t.1.clone()).unwrap_or_else(|| f.to_string());
+        let folders = omc_rules::catalog::pod_folders(ctx.trucks_shown().iter().map(|t| t.pod.as_str()));
+        let (lx, rx, top, w, h) = (r[0] + 14.0, r[0] + 346.0, r[1] + 52.0, 220.0, 200.0);
+        if crate::bitmap::context::pod_folder_select(ui, ctx, "opp.podFolder", [lx, top, w, 20.0], &folders, &mut self.pod_folder, true) {
+            self.avail_at = None;
+            self.filter.clear();
+            ui.scroll_list_to("opp.available", 0);
+        }
         let words = self.filter.trim().to_lowercase();
         let available: Vec<(String, String)> = shown
             .iter()
+            .filter(|(f, _)| ctx.catalog.truck(f).is_some_and(|t| omc_rules::catalog::pod_folder(&t.pod) == self.pod_folder))
             .filter(|(f, n)| (self.spectator || *f != self.player) && !self.selected.contains(f) && (words.is_empty() || n.to_lowercase().contains(&words) || f.to_lowercase().contains(&words)))
             .cloned()
             .collect();
-        let (lx, rx, top, w, h) = (r[0] + 14.0, r[0] + 346.0, r[1] + 52.0, 220.0, 200.0);
         ui.text(FontKind::Body, lx, top - 16.0, &ctx.t("Available trucks: <<1>>", &[&available.len().to_string()]), colors::GOLD);
         ui.text(FontKind::Body, rx, top - 16.0, &ctx.t("Selected opponents: <<1>>/<<2>>", &[&self.selected.len().to_string(), &self.full.to_string()]), colors::GOLD);
-        ui.text_field("opp.filter", [lx, top, w, 20.0], &mut self.filter, 40);
+        ui.text_field("opp.filter", [lx, top + 24.0, w, 20.0], &mut self.filter, 40);
         if self.filter.is_empty() && ui.editing_text("opp.filter").is_none_or(str::is_empty) {
-            ui.text(FontKind::Small, lx + 5.0, top + 4.0, &ctx.tr("Filter"), colors::MUTED);
+            ui.text(FontKind::Small, lx + 5.0, top + 28.0, &ctx.tr("Filter"), colors::MUTED);
         }
-        ui.panel([lx, top + 24.0, w, h - 24.0]);
+        ui.panel([lx, top + 48.0, w, h - 48.0]);
         let rows: Vec<Vec<String>> = available.iter().map(|t| vec![t.1.clone()]).collect();
         self.avail_at = self.avail_at.filter(|&i| i < rows.len());
-        let ev = ui.list("opp.available", [lx, top + 24.0, w, h - 24.0], &rows, &[], self.avail_at, true);
+        let ev = ui.list("opp.available", [lx, top + 48.0, w, h - 48.0], &rows, &[], self.avail_at, true);
         if let Some(i) = ev.clicked {
             self.avail_at = Some(i);
         }

@@ -81,6 +81,8 @@ pub struct PodSet {
     first: Option<String>,
     /// Every visible entry once, in lookup order (`palette-resolver.js` `mergedArchive`), made when first asked for.
     merged: Arc<OnceLock<PodArchive>>,
+    /// Winning directory entry per path, built lazily and shared by clones of this view.
+    lookup: Arc<OnceLock<HashMap<String, (usize, usize)>>>,
 }
 
 /// A path found: the mount that wins it and its entry there.
@@ -123,7 +125,7 @@ impl PodSet {
         if let Some(f) = &first {
             order = split(order, &|t| &t.mount.name == f);
         }
-        Self { tables, order: Arc::new(order), family, game, first, merged: Arc::new(OnceLock::new()) }
+        Self { tables, order: Arc::new(order), family, game, first, merged: Arc::new(OnceLock::new()), lookup: Arc::new(OnceLock::new()) }
     }
 
     /// The view's entries as one archive: each visible path once, the entry of the mount that wins it, in lookup
@@ -186,10 +188,20 @@ impl PodSet {
     /// The mount and entry that win `path`.
     pub fn find(&self, path: &str) -> Option<Hit<'_>> {
         let key = normalize_pod_path(path);
-        self.order.iter().find_map(|&i| {
-            let t = &self.tables[i];
-            t.by_path.get(&key).map(|&e| Hit { mount: &t.mount, entry: &t.mount.archive.entries[e], path: key.clone() })
-        })
+        let lookup = self.lookup.get_or_init(|| {
+            let mut lookup = HashMap::new();
+            for &i in self.order.iter() {
+                for (path, &e) in &self.tables[i].by_path {
+                    if !lookup.contains_key(path) {
+                        lookup.insert(path.clone(), (i, e));
+                    }
+                }
+            }
+            lookup
+        });
+        let &(i, e) = lookup.get(&key)?;
+        let t = &self.tables[i];
+        Some(Hit { mount: &t.mount, entry: &t.mount.archive.entries[e], path: key })
     }
 
     /// The bytes of `path`, `None` when no mount has it.

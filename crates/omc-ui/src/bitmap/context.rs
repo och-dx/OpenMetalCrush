@@ -5,6 +5,7 @@
 //! loads and saves.
 
 use super::draw::Image;
+use super::ui::Ui;
 use omc_rules::catalog::Catalog;
 use omc_rules::hall_of_fame::Hall;
 use omc_rules::profile::{Garage, Profiles};
@@ -185,6 +186,7 @@ pub enum MenuAction {
     StartRace(RaceRequest),
     /// The Options dialog (egui).
     OpenOptions,
+    ToggleFullscreen,
     /// The Options dialog on one extension's settings (the Races screen's Settings beside Mode).
     OpenExtensionOptions(String),
     /// The Web Page button: openmtm2.github.io in the system's browser.
@@ -246,6 +248,7 @@ pub struct MenuContext<'a> {
     pub results: Option<&'a RaceResults>,
     /// The name and version the About screen and the start show (`product.rs`).
     pub product: (&'a str, &'a str),
+    pub fullscreen: bool,
     /// The installed game's build, when the exe could be read.
     pub exe_version: Option<&'a str>,
     /// The truck preview a screen wants drawn this frame.
@@ -307,5 +310,19 @@ impl MenuContext<'_> {
         let shown = self.trucks_shown();
         let last = self.data.profiles.current_driver().last_truck.clone();
         shown.iter().find(|t| Some(&t.file) == last.as_ref()).or(shown.first()).map(|t| t.file.clone())
+    }
+}
+
+/// Custom Patch: a presentation-only POD folder chooser. Does not modify the catalog or mount order.
+/// Returns true if the filter changes (including when the folder disappears after a POD manager update).
+pub fn pod_folder_select(ui: &mut Ui, ctx: &MenuContext, key: &str, rect: [f32; 4], folders: &[String], folder: &mut String, enabled: bool) -> bool {
+    let mut index = folders.iter().position(|f| f.as_str() == folder.as_str()).unwrap_or(0);
+    let labels: Vec<String> = folders.iter().map(|f| if f.is_empty() { ctx.tr("Game Root") } else { f.clone() }).collect();
+    ui.select(key, rect, &labels, &mut index, enabled && folders.len() > 1);
+    if let Some(next) = folders.get(index).filter(|f| f.as_str() != folder.as_str()) {
+        *folder = next.clone();
+        true
+    } else {
+        false
     }
 }

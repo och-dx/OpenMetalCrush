@@ -233,12 +233,12 @@ pub fn lamp_level(light: &Lamp, s: &LampState) -> f64 {
     }
 }
 
-/// How brightly a lit lamp's lens glows against the screen's white (`lensGlow`): a headlight 7 times, a tail lamp 4.5,
+/// How brightly a lit lamp's lens glows against the screen's white (`lensGlow`): a headlight 3.5 times, a tail lamp 2.25,
 /// others 3, and by day (`daylight` 1) 0.45 of that.
 pub fn lens_glow(light: &Lamp, level: f64, daylight: f64) -> f64 {
     let full = match light.kind {
-        0 | 3 => 7.0,
-        1 => 4.5,
+        0 | 3 => 3.5,
+        1 => 2.25,
         _ => 3.0,
     };
     level * full * (1.0 - 0.55 * daylight.clamp(0.0, 1.0))
@@ -275,10 +275,10 @@ pub fn headlight_reach(daylight: f64) -> f64 {
 }
 
 /// How far past its drawn cone a lamp's light still reaches the ground, as a share of the cone's length (`POOL_REACH`).
-pub const POOL_REACH: f64 = 2.0;
+pub const POOL_REACH: f64 = 4.0;
 
 /// A beam as light in the air at full level and in air that shows it fully (render/light-beam.js `SHAFT_INTENSITY`).
-pub const SHAFT_INTENSITY: f64 = 0.2;
+pub const SHAFT_INTENSITY: f64 = 0.035;
 
 /// How much of a beam shows against the weather's own light (OMC only, user 2026-12-08): a beam is light added to the
 /// air, which the eye sees only against the dark. Full from Night's light (0.25, `WeatherLook::light`) down, fading
@@ -328,18 +328,19 @@ pub fn headlight_pool(lights: &[Lamp]) -> Option<HeadlightPool> {
     let spread = lamps.iter().map(|l| (l.pos[0] - pos[0]).hypot(l.pos[1] - pos[1])).fold(f64::NEG_INFINITY, f64::max);
     let cone_length = lamps.iter().map(|l| l.cone_length).fold(f64::NEG_INFINITY, f64::max);
     let angle = lamps.iter().map(|l| (l.cone_rim.max(l.cone_base) + spread).atan2(l.cone_length)).fold(f64::NEG_INFINITY, f64::max);
-    Some(HeadlightPool { pos, dir, angle: angle.min(std::f64::consts::PI / 3.0), reach: cone_length * POOL_REACH })
+    // Custom patch: broaden the surface pool without changing the visible lamp cone or its aim.
+    Some(HeadlightPool { pos, dir, angle: (angle * 2.5).clamp(0.85, std::f64::consts::PI / 3.0), reach: cone_length * POOL_REACH })
 }
 
-/// A headlight pool's strength in the dark (render/weather-scene.js `SPOT_INTENSITY`): about a clear day's sun.
-pub const POOL_STRENGTH: f64 = 2.4;
+/// Custom patch: stronger surface illumination, independent of the visible beam and lens glow.
+pub const POOL_STRENGTH: f64 = 7.2;
 /// The scene's pools, one a truck that can be lit at once (weather-scene.js `SPOTS`).
 pub const POOL_SLOTS: usize = 4;
 /// The pool of the game's own lamps, the same for every truck (`DEFAULT_POOL`): its half-angle (rad) and reach (feet).
-pub const DEFAULT_POOL_ANGLE: f64 = 0.55;
-pub const DEFAULT_POOL_DISTANCE: f64 = 300.0;
-/// The pools' soft edge (weather-scene.js: three.js `SpotLight` penumbra 0.65) and colour (0xfff2d8, linear).
-pub const POOL_PENUMBRA: f64 = 0.65;
+pub const DEFAULT_POOL_ANGLE: f64 = 0.85;
+pub const DEFAULT_POOL_DISTANCE: f64 = 600.0;
+/// Custom patch: fade the surface pool from its axis to its outer edge.
+pub const POOL_PENUMBRA: f64 = 1.0;
 pub const POOL_COLOUR: [f64; 3] = [1.0, 0.887_923, 0.686_685];
 
 /// A truck as the pools see it (`placeHeadlightPools`'s `trucks`): game feet, its heading (rad), whether its lamps are
@@ -782,9 +783,9 @@ mod tests {
         let pool = headlight_pool(&lights).unwrap();
         assert!(pool.pos.iter().zip([0.0, 2.0, 8.7]).all(|(a, b)| (a - b).abs() < 1e-9));
         assert!((pool.dir[1] - (-0.1745f64).sin()).abs() < 1e-9 && pool.dir[2] > 0.98);
-        assert!((pool.angle - (11.0f64 + 2.4).atan2(75.0)).abs() < 1e-9);
-        assert_eq!(pool.reach, 150.0);
-        assert_eq!(headlight_pool(&[roof]).unwrap().reach, 80.0);
+        assert!((pool.angle - 0.85).abs() < 1e-9);
+        assert_eq!(pool.reach, 300.0);
+        assert_eq!(headlight_pool(&[roof]).unwrap().reach, 160.0);
         assert!(headlight_pool(&[tail]).is_none() && headlight_pool(&[]).is_none());
         // Placed by the truck's rotation: turned to face +x, it throws along +x from its own lamps.
         let turned = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0];
@@ -793,7 +794,7 @@ mod tests {
         let p = slots[0].position;
         assert!((p[0] - 108.7).abs() < 1e-9 && (p[1] - 12.0).abs() < 1e-9 && (p[2] + 50.0).abs() < 1e-9);
         assert!(slots[0].target[0] > 200.0);
-        assert_eq!((slots[0].angle, slots[0].distance), (pool.angle, 150.0));
+        assert_eq!((slots[0].angle, slots[0].distance), (pool.angle, 300.0));
         // A replay's truck, given without its lamps, takes the game's pool 6 ft ahead of it.
         let (_, slots) = place_headlight_pools(&[PoolTruck { own_pool: false, pool: None, ..t }], &PoolEnv { daylight: 0.0, ..DAY }, 1);
         assert_eq!((slots[0].intensity, slots[0].angle), (2.4, DEFAULT_POOL_ANGLE));

@@ -432,6 +432,8 @@ pub struct Settings {
     pub loose_wheels: bool,
     pub loose_wheels_repair_s: u32,
     pub auto_shift: bool,
+    pub mtm_handbrake: bool,
+    pub mtm_physics_enhancements: bool,
     pub steering_response: u32,
     pub steer_model: SteerModel,
     pub steer_range: u32,
@@ -577,6 +579,8 @@ pub struct Settings {
     /// OMC only (user, 2026-12-07): with the ray-traced shadows, what glossy paint, Community Patch 3's shiny materials and
     /// rain puddles mirror traced against the world (view.wgsl `rt_reflect`). Off by default.
     pub rt_reflections: bool,
+    /// Independent hard shadows from vehicle light pools; off by default.
+    pub rt_vehicle_lights: bool,
     pub texture_size: u32,
     pub draw_cells: u32,
     pub backdrops: bool,
@@ -653,6 +657,8 @@ impl Default for Settings {
             loose_wheels: false,
             loose_wheels_repair_s: 8,
             auto_shift: true,
+            mtm_handbrake: true,
+            mtm_physics_enhancements: true,
             steering_response: 10,
             steer_model: SteerModel::Original,
             steer_range: 90,
@@ -771,6 +777,7 @@ impl Default for Settings {
             rt_ao: false,
             rt_gi: false,
             rt_reflections: false,
+            rt_vehicle_lights: false,
             texture_size: 2048,
             draw_cells: 128,
             backdrops: false,

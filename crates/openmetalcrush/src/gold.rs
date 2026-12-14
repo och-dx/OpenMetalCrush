@@ -70,6 +70,7 @@ pub struct Gold {
     typed: String,
     down: HashSet<String>,
     hold_way: f64,
+    hold_key: Option<String>,
     held_for: f64,
     /// The pad's D-pad zoom held (`padZoom`): -1 out, +1 in, 0 none; and for how long.
     pad_way: f64,
@@ -78,19 +79,11 @@ pub struct Gold {
     pub shots: u32,
 }
 
-fn is_zoom_out(code: &str) -> bool {
-    code == "Minus" || code == "NumpadSubtract"
-}
-
-fn is_zoom_in(code: &str) -> bool {
-    code == "Equal" || code == "NumpadAdd"
-}
-
 impl Gold {
     /// `saved_zoom`: the option's zoom kept from the last race (`settings.zModeZoom`).
     pub fn new(z_cameras: bool, saved_zoom: f64) -> Gold {
         let zoom_value = if z_cameras { kept_zoom(saved_zoom).unwrap_or(ZOOM_ONE) } else { ZOOM_ONE };
-        Gold { gold: false, fps: false, slew: false, autopilot: 0, z_mode: false, zoom_value, z_cameras, typed: String::new(), down: HashSet::new(), hold_way: 0.0, held_for: 0.0, pad_way: 0.0, pad_for: 0.0, frame_s: 1.0 / 60.0, shots: 0 }
+        Gold { gold: false, fps: false, slew: false, autopilot: 0, z_mode: false, zoom_value, z_cameras, typed: String::new(), down: HashSet::new(), hold_way: 0.0, hold_key: None, held_for: 0.0, pad_way: 0.0, pad_for: 0.0, frame_s: 1.0 / 60.0, shots: 0 }
     }
 
     /// The view's zoom factor (`camera.zoom`).
@@ -137,13 +130,13 @@ impl Gold {
 
     /// A key went down (`onKeyDown`). `chord`: Ctrl or Alt held. `ask` runs a session command and answers.
     pub fn key_down(
-        &mut self, code: &str, repeat: bool, chord: bool, shift: bool, weather: (i32, Option<u32>), ask: &mut dyn FnMut(Command) -> Option<CommandResult>,
+        &mut self, code: &str, repeat: bool, chord: bool, shift: bool, weather: (i32, Option<u32>), bindings: &omc_rules::input::bindings::Bindings, ask: &mut dyn FnMut(Command) -> Option<CommandResult>,
     ) -> GoldKey {
         let (weather, weather_mask) = weather;
         let mut out = GoldKey::default();
         self.down.insert(code.to_string());
         if repeat {
-            out.taken = self.hold_way != 0.0 && (is_zoom_out(code) || is_zoom_in(code));
+            out.taken = self.hold_way != 0.0 && self.hold_key.as_deref() == Some(code);
             return out;
         }
         if !chord {
@@ -170,17 +163,19 @@ impl Gold {
         }
         if self.z_keys() {
             let zoom_key = !chord && (self.z_mode || shift);
-            if zoom_key && is_zoom_out(code) {
+            if zoom_key && bindings.is("cameraUp", code) {
                 self.set_zoom(self.zoom_value + ZOOM_STEP, &mut out);
                 self.hold_way = -1.0;
+                self.hold_key = Some(code.to_string());
                 self.held_for = 0.0;
                 out.flash = Some(self.zoom_text());
                 out.taken = true;
                 return out;
             }
-            if zoom_key && is_zoom_in(code) {
+            if zoom_key && bindings.is("cameraDown", code) {
                 self.set_zoom(self.zoom_value - ZOOM_STEP, &mut out);
                 self.hold_way = 1.0;
+                self.hold_key = Some(code.to_string());
                 self.held_for = 0.0;
                 out.flash = Some(self.zoom_text());
                 out.taken = true;
@@ -254,8 +249,9 @@ impl Gold {
 
     pub fn key_up(&mut self, code: &str) {
         self.down.remove(code);
-        if (self.hold_way < 0.0 && is_zoom_out(code)) || (self.hold_way > 0.0 && is_zoom_in(code)) || code.starts_with("Shift") {
+        if self.hold_key.as_deref() == Some(code) || code.starts_with("Shift") {
             self.hold_way = 0.0;
+            self.hold_key = None;
         }
     }
 
@@ -284,6 +280,7 @@ impl Gold {
             let shift = self.down.contains("ShiftLeft") || self.down.contains("ShiftRight");
             if self.hold_way != 0.0 && !(self.z_keys() && (self.z_mode || shift)) {
                 self.hold_way = 0.0;
+                self.hold_key = None;
             }
             let mut way = 0.0;
             if self.hold_way != 0.0 {
@@ -366,7 +363,7 @@ mod tests {
     fn typed(g: &mut Gold, word: &str, ask: &mut dyn FnMut(Command) -> Option<CommandResult>) -> GoldKey {
         let mut last = GoldKey::default();
         for c in word.chars() {
-            last = g.key_down(&format!("Key{c}"), false, false, false, (0, None), ask);
+            last = g.key_down(&format!("Key{c}"), false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), ask);
             g.key_up(&format!("Key{c}"));
         }
         last
@@ -385,10 +382,10 @@ mod tests {
             r
         };
         let mut g = Gold::new(false, ZOOM_ONE);
-        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &mut ask), GoldKey::default(), "nothing without GOLD");
+        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask), GoldKey::default(), "nothing without GOLD");
         assert_eq!(typed(&mut g, "GOLD", &mut ask).flash.as_deref(), Some("GOLD on"));
-        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &mut ask).flash.as_deref(), Some("Autopilot: full autopilot"));
-        g.key_down("KeyY", false, true, false, (0, None), &mut ask);
+        assert_eq!(g.key_down("KeyT", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask).flash.as_deref(), Some("Autopilot: full autopilot"));
+        g.key_down("KeyY", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
         assert!(g.slew);
         assert!(g.claims("Digit4", false));
         assert_eq!(g.slew_input(3).map(|s| s.truck), Some(Some(3)));
@@ -398,18 +395,36 @@ mod tests {
     }
 
     #[test]
+    fn z_zoom_follows_remapped_view_keys() {
+        let mut saved = std::collections::BTreeMap::new();
+        saved.insert("cameraUp".to_string(), vec!["Home".to_string()]);
+        saved.insert("cameraDown".to_string(), vec!["End".to_string()]);
+        let bindings = omc_rules::input::bindings::merge_bindings(Some(&saved));
+        let mut g = Gold::new(false, ZOOM_ONE);
+        g.z_mode = true;
+        let mut ask = |_: Command| None;
+        assert!(!g.key_down("Minus", false, false, false, (0, None), &bindings, &mut ask).taken);
+        assert!(g.key_down("Home", false, false, false, (0, None), &bindings, &mut ask).taken);
+        assert_eq!(g.zoom_value, ZOOM_ONE + ZOOM_STEP);
+        g.key_up("Home");
+        assert_eq!(g.hold_way, 0.0);
+        assert!(g.key_down("End", false, false, false, (0, None), &bindings, &mut ask).taken);
+        assert_eq!(g.zoom_value, ZOOM_ONE);
+    }
+
+    #[test]
     fn z_mode_zooms_in_the_games_steps() {
         let mut ask = |_: Command| None;
         let mut g = Gold::new(false, ZOOM_ONE);
         typed(&mut g, "GOLD", &mut ask);
-        g.key_down("KeyZ", false, false, false, (0, None), &mut ask);
+        g.key_down("KeyZ", false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
         assert!(g.z_mode);
-        let k = g.key_down("Equal", false, false, false, (0, None), &mut ask);
+        let k = g.key_down("Equal", false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
         assert!(k.taken);
         assert_eq!(g.zoom_value, ZOOM_ONE - ZOOM_STEP);
-        g.key_down("KeyZ", false, false, false, (0, None), &mut ask);
+        g.key_down("KeyZ", false, false, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
         assert_eq!(g.zoom_value, ZOOM_ONE, "leaving Z mode puts the view's zoom back");
-        let w = g.key_down("KeyW", false, true, false, (0, None), &mut ask);
+        let w = g.key_down("KeyW", false, true, false, (0, None), &omc_rules::input::bindings::merge_bindings(None), &mut ask);
         assert_eq!(w.acts, vec![GoldAct::Weather(omc_rules::weather::next_weather(0, None))]);
     }
 }

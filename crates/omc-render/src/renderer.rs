@@ -165,6 +165,7 @@ pub struct RaceDraw<'a> {
     /// is summed at each lit point, put out or not; none while none is lit. Drawn only where the race's pipelines have
     /// them (`RenderVisuals::pools`).
     pub pools: &'a [PoolLight],
+    pub rear_pools: &'a [PoolLight],
     /// The classic look's ground is lit (weather-scene.js `set`: its lit twin in the weathers that light the lamps).
     pub ground_lit: bool,
     /// Time Attack's see-through ghost truck (race.js `ghostTruck`), drawn with the extension scene's pipeline.
@@ -273,6 +274,8 @@ pub struct PoolLight {
     pub decay: f32,
     pub intensity: f32,
     pub colour: [f32; 3],
+    /// Only vehicle light pools cast the optional ray-traced light shadows.
+    pub vehicle: bool,
 }
 
 /// The 3D cockpit (render/cockpit3d.js), hung from truck `truck` of the frame: cockpit `cockpit` of the scene, each
@@ -280,6 +283,7 @@ pub struct PoolLight {
 /// lamp lit and the shift light.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CockpitDraw {
+    pub instruments_on: bool,
     pub cockpit: usize,
     pub truck: usize,
     pub turns: [([f32; 3], f32); 4],
@@ -398,7 +402,7 @@ fn pool_uniform(pools: &[PoolLight], ground_lit: bool) -> ([[f32; 4]; POOL_LIGHT
         let d = (Vec3::from(p.target) - Vec3::from(p.position)).normalize_or(Vec3::NEG_Y);
         at[i] = [p.position[0], p.position[1], p.position[2], p.intensity];
         way[i] = [d.x, d.y, d.z, p.distance];
-        cone[i] = [p.angle.cos(), (p.angle * (1.0 - p.penumbra)).cos(), p.decay, 0.0];
+        cone[i] = [p.angle.cos(), (p.angle * (1.0 - p.penumbra)).cos(), p.decay, if p.vehicle { 1.0 } else { 0.0 }];
         colour[i] = [p.colour[0], p.colour[1], p.colour[2], 0.0];
     }
     (at, way, cone, colour, [pools.len().min(POOL_LIGHTS) as f32, ground_lit as u32 as f32, 0.0, 0.0])
@@ -496,6 +500,8 @@ struct LoadedHeli {
 
 /// A loaded 3D cockpit: its cab's, moving parts' (with each pivot in the body's scene frame) and lamps' draws.
 struct LoadedCockpit {
+    lit_cab: Vec<Draw>,
+    lit_needles: [Option<Vec<Draw>>; 2],
     cab: Vec<Draw>,
     parts: [Option<(Vec<Draw>, Vec3)>; 4],
     gear_lamps: [Vec<Draw>; 6],
@@ -1126,7 +1132,7 @@ impl Renderer {
         let depth = depth_view(&device, config.width, config.height);
         let mut shaders = Shaders::new().map_err(RenderError::Shader)?;
         let sample_counts = [format, crate::post::HDR].map(|f| (f, adapter.get_texture_format_features(f).flags));
-        let usable = |v: RenderVisuals| RenderVisuals { rt_shadows: v.rt_shadows && ray_query, rt_ao: v.rt_ao && v.rt_shadows && ray_query, rt_gi: v.rt_gi && v.rt_shadows && ray_query, rt_reflections: v.rt_reflections && v.rt_shadows && ray_query, ..v };
+        let usable = |v: RenderVisuals| RenderVisuals { rt_shadows: v.rt_shadows && ray_query, rt_ao: v.rt_ao && v.rt_shadows && ray_query, rt_gi: v.rt_gi && v.rt_shadows && ray_query, rt_reflections: v.rt_reflections && v.rt_shadows && ray_query, rt_vehicle_lights: v.rt_vehicle_lights && ray_query, ..v };
         let options = RenderOptions { first: options.first.map(usable), ..options };
         let first = options.first.map(|v| set_key(&config, &sample_counts, &v).1);
         let pipelines = build_pipelines(&device, &mut shaders, first.unwrap_or(SetKey { format, samples: 1, defines: Vec::new() }), ray_query)?;
@@ -1263,7 +1269,7 @@ impl Renderer {
     /// `visuals` as this device can draw them: no ray-traced shadows without ray queries.
     fn usable(&self, visuals: &RenderVisuals) -> RenderVisuals {
         let rt = visuals.rt_shadows && self.ray_query;
-        RenderVisuals { rt_shadows: rt, rt_ao: visuals.rt_ao && rt, rt_gi: visuals.rt_gi && rt, rt_reflections: visuals.rt_reflections && rt, ..*visuals }
+        RenderVisuals { rt_shadows: rt, rt_ao: visuals.rt_ao && rt, rt_gi: visuals.rt_gi && rt, rt_reflections: visuals.rt_reflections && rt, rt_vehicle_lights: visuals.rt_vehicle_lights && self.ray_query, ..*visuals }
     }
 
     /// The chain of passes and the world's pipelines `visuals` ask for at the window's size now.
@@ -1910,12 +1916,17 @@ impl Renderer {
         let mut casters: Vec<(Draw, u32, u32)> = Vec::new();
         // Ray-traced shadows (rt_shadows.rs): what is solid casts by rays, not into the kept copies; the ground boxes'
         // draws and each placed model's, with their instances.
-        let rt_on = self.visuals.rt_shadows && scene.sun_shadows;
+        let rt_sun_on = self.visuals.rt_shadows && scene.sun_shadows;
+        let rt_vehicle_on = self.visuals.rt_vehicle_lights;
+        let rt_on = rt_sun_on || rt_vehicle_on;
         // The occlusion, the bounced light and the reflections read the surfaces a ray hits (view.wgsl `RT_HIT`), and see
         // the cut-outs and the models turned to the camera, by their textures' alpha (rt_shadows.rs `MASK_CUT`).
-        let rt_hit = rt_on && (self.visuals.rt_ao || self.visuals.rt_gi || self.visuals.rt_reflections);
+        let rt_hit = rt_sun_on && (self.visuals.rt_ao || self.visuals.rt_gi || self.visuals.rt_reflections);
+        // Vehicle shadows also need the alpha tables, but never change the original hit shading.
+        let rt_read = rt_hit || rt_vehicle_on;
         let mut rt = crate::rt_shadows::RtInput::default();
         let mut rt_boxes: Vec<Draw> = Vec::new();
+        let mut rt_box_cuts: Vec<Draw> = Vec::new();
         let identity = Instance { model: Mat4::IDENTITY.to_cols_array(), info: [0; 4] };
         let identity_slot = instances.len() as u32;
         instances.push(identity);
@@ -1954,7 +1965,10 @@ impl Renderer {
                 if casts && !dr.key.blended {
                     if rt_on && geo.solid(&dr) {
                         rt_boxes.push(dr);
-                    } else {
+                    } else if rt_vehicle_on && !dr.key.additive {
+                        rt_box_cuts.push(dr);
+                    }
+                    if !(rt_sun_on && geo.solid(&dr)) {
                         casters.push((dr, identity_slot, 1));
                     }
                 }
@@ -2028,10 +2042,10 @@ impl Renderer {
             // A placed model that keeps its shape casts by rays (rt_shadows.rs); its cut-outs into the kept copies. Its
             // cut-outs, or all of it turned to the camera, are seen by the rays that read hits (`MASK_CUT`).
             let traced = rt_on && !obj.facing && animated.is_none();
-            let traced_cut = rt_hit && animated.is_none();
+            let traced_cut = rt_read && animated.is_none();
             for &dr in &draws {
                 statics.push((dr, base, obj.placements.len() as u32));
-                if !(traced && geo.solid(&dr)) {
+                if !(rt_sun_on && traced && geo.solid(&dr)) {
                     casters.push((dr, base, obj.placements.len() as u32));
                 }
             }
@@ -2053,7 +2067,7 @@ impl Renderer {
             }
             let scale = obj.placements.iter().map(|p| p.local_scale.iter().fold(0f32, |a, b| a.max(b.abs()))).fold(1f32, f32::max);
             // Moved, it casts with what moves: by rays where it is traced, its cut-outs alone into the cascades.
-            let cast: Vec<Draw> = if traced { draws.iter().filter(|dr| !geo.solid(dr)).copied().collect() } else { draws };
+            let cast: Vec<Draw> = if rt_sun_on && traced { draws.iter().filter(|dr| !geo.solid(dr)).copied().collect() } else { draws };
             object_draws.push((cast, reach * scale));
         }
         // Community Patch 4's trees and grass (vegetation.rs): each layer's mesh with the world's, its instances by chunk
@@ -2140,6 +2154,8 @@ impl Renderer {
             .iter()
             .map(|c| LoadedCockpit {
                 cab: geo.add(&c.cab),
+                lit_cab: geo.add(&c.lit_cab),
+                lit_needles: std::array::from_fn(|i| c.lit_needles[i].as_ref().map(|m| geo.add(m))),
                 parts: std::array::from_fn(|i| c.parts[i].as_ref().map(|(m, p)| (geo.add(m), Vec3::new(p[0] as f32, p[1] as f32, -p[2] as f32)))),
                 gear_lamps: std::array::from_fn(|i| geo.add(&c.gear_lamps[i])),
                 shift_light: geo.add(&c.shift_light),
@@ -2177,6 +2193,20 @@ impl Renderer {
                 let parts: Vec<&Vec<Draw>> = std::iter::once(&t.body).chain(&t.wheels).chain(&t.axles).collect();
                 rt.trucks.push(std::array::from_fn(|k| mesh_of(geo.rt_runs(parts[k].iter()))));
             }
+            // Put additional cut-out boxes and truck parts in a separate mask. In particular,
+            // a merged draw with one cut-out must not lose its opaque triangles as light blockers.
+            if rt_vehicle_on {
+                if let Some(mesh) = mesh_of(geo.rt_cut_runs(&rt_box_cuts, false)) {
+                    rt.vehicle_only.push(mesh);
+                    rt.statics.push((mesh, identity_slot, Mat4::IDENTITY, false));
+                }
+                for t in &loaded {
+                    let parts: Vec<&Vec<Draw>> = std::iter::once(&t.body).chain(&t.wheels).chain(&t.axles).collect();
+                    let meshes = std::array::from_fn(|k| mesh_of(geo.rt_cut_runs(parts[k].iter(), false)));
+                    rt.vehicle_only.extend(meshes.iter().flatten().copied());
+                    rt.vehicle_trucks.push(meshes);
+                }
+            }
         }
         // The keyframed models' poses are written into the vertices (keyframed.rs).
         let vertex_usage = if keyframed_meshes.is_empty() { wgpu::BufferUsages::VERTEX } else { wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE };
@@ -2184,8 +2214,8 @@ impl Renderer {
         let rt_input = if rt_on { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() };
         // The occlusion, global illumination and reflections read the hit surfaces' vertices and indices too (view.wgsl
         // `RT_HIT`).
-        let rt_input = if rt_hit { rt_input | wgpu::BufferUsages::STORAGE } else { rt_input };
-        let hit_tables = rt_hit.then(|| {
+        let rt_input = if rt_read { rt_input | wgpu::BufferUsages::STORAGE } else { rt_input };
+        let hit_tables = rt_read.then(|| {
             let arrays: Vec<&TextureArray> = std::iter::once(&white).chain(scene.textures.arrays.iter()).collect();
             let atlas = crate::rt_shadows::atlas(&arrays, d.limits().max_texture_array_layers);
             crate::rt_shadows::HitTables::new(d, &self.queue, &atlas, &crate::rt_shadows::run_table(&rt.meshes, &atlas.bases))
@@ -2334,7 +2364,7 @@ impl Renderer {
                     }
                     // The ground in each copy of the world (instance k its copy k), from behind; by rays with the
                     // ray-traced shadows.
-                    if !ground_casters.is_empty() && rt_scene.is_none() {
+                    if !ground_casters.is_empty() && !rt_sun_on {
                         enc.set_bind_group(0, &shadow_static_group, &[((SLOT_GROUND + i) as u64 * CASTER_STRIDE) as u32]);
                         enc.set_pipeline(&self.pipelines.ground_caster);
                         let n_copies = if scene.single_copy { 1 } else { 9 };
@@ -2823,7 +2853,7 @@ impl Renderer {
         };
         // The lights on the ground, where the race's pipelines sum them (`RenderVisuals::pools`): the headlights' pools,
         // the gantry's light and the track lights' nearest pools.
-        let pools: Vec<PoolLight> = f.race.pools.iter().copied().chain(gantry.light).chain(crate::track_lights::pools(&track_lights)).collect();
+        let pools: Vec<PoolLight> = f.race.pools.iter().copied().chain(gantry.light).chain(crate::track_lights::pools(&track_lights)).chain(f.race.rear_pools.iter().copied()).collect();
         let pool_u = pool_uniform(if self.visuals.pools { &pools } else { &[] }, self.visuals.pools && f.race.ground_lit);
         let mut u = ViewUniform {
             view_proj: (drawn_proj * view).to_cols_array(),
@@ -3021,11 +3051,11 @@ impl Renderer {
                     self.queue.write_buffer(&t.instances, ms.slot as u64 * stride, bytemuck::bytes_of(&model.to_cols_array()));
                 }
             }
-            let poses: Vec<TruckPose> = f.trucks.iter().map(|d| d.pose).collect();
-            if poses.len() != frames.trucks.len() || poses.iter().zip(&frames.trucks).any(|(a, b)| !poses_close(a, b)) {
+            if f.trucks.len() != frames.trucks.len() || f.trucks.iter().zip(&frames.trucks).any(|(a, b)| !poses_close(&a.pose, b)) {
                 cast_moved = true;
             }
-            frames.trucks = poses;
+            frames.trucks.clear();
+            frames.trucks.extend(f.trucks.iter().map(|d| d.pose));
             let mut inst: Vec<Instance> = Vec::with_capacity(f.trucks.len() * TRUCK_SLOTS);
             let mut glows: Vec<(Mat4, f32, &Vec<Draw>)> = Vec::new();
             for (k_truck, d) in f.trucks.iter().take(t.truck_capacity / TRUCK_SLOTS).enumerate() {
@@ -3155,16 +3185,21 @@ impl Renderer {
                     inst.push(Instance { model: m.to_cols_array(), info: [2, 0, 0, 0] });
                     (slot, draws)
                 }
-                let mut placed: Vec<(u32, &[Draw])> = vec![add(body, &lc.cab, &mut inst)];
+                let mut placed: Vec<(u32, &[Draw])> = vec![add(body, if cd.instruments_on { &lc.lit_cab } else { &lc.cab }, &mut inst)];
+                // Cockpit instances have no truck grime. Its unused y word carries the selected PRN123 row (1..6).
+                inst[placed[0].0 as usize].info[1] = cd.gear_lamp.filter(|&k| k < 6).map_or(0, |k| k as u32 + 1);
                 for (k, part) in lc.parts.iter().enumerate() {
                     if let Some((draws, pivot)) = part {
                         let (axis, angle) = cd.turns[k];
                         let turn = Quat::from_axis_angle(Vec3::from(axis).normalize_or(Vec3::Y), angle);
+                        let draws = if cd.instruments_on { lc.lit_needles.get(k).and_then(|m| m.as_ref()).unwrap_or(draws) } else { draws };
                         placed.push(add(body * Mat4::from_rotation_translation(turn, *pivot), draws, &mut inst));
                     }
                 }
-                if let Some(l) = cd.gear_lamp.and_then(|k| lc.gear_lamps.get(k)) {
-                    placed.push(add(body, l, &mut inst));
+                // The stock plate is recoloured in its own material. Custom cockpits can still draw a separate lamp.
+                let cab_slot = placed[0].0;
+                if let Some(lamp) = cd.gear_lamp.and_then(|k| lc.gear_lamps.get(k)) {
+                    placed.push((cab_slot, lamp));
                 }
                 if cd.shift_light {
                     placed.push(add(body, &lc.shift_light, &mut inst));
@@ -3250,7 +3285,8 @@ impl Renderer {
                 if let (Some((at, dir, intensity)), Some(beam)) = (l.beam, lamp.beam) {
                     if l.rich {
                         // The eye the shaft is aimed at is the frame's camera's, the mirror's too (`aimShaft`).
-                        shaft_verts.extend(crate::glow::shaft(body, scene_local(at), scene_local(dir), &beam, eye, l.tone.map(|c| c * intensity)));
+                        let beam = crate::scene::Beam { rim: beam.base + (beam.rim - beam.base).max(0.0) * 1.5, ..beam };
+                        shaft_verts.extend(crate::glow::shaft(body, scene_local(at), scene_local(dir), &beam, eye, l.tone.map(|c| c * intensity)).into_iter().map(|mut v| { v.shape[3] += 2.0; v }));
                     } else if let Some(fuzz) = beam.fuzz {
                         let verts = crate::glow::beam_cone(body, scene_local(at), scene_local(dir), &beam, intensity);
                         crate::glow::push_run(&mut beam_runs, &mut beam_verts, fuzz.array as usize + 1, &verts);
@@ -3412,7 +3448,7 @@ impl Renderer {
                 // What moves, over it, where its shadow can fall in this cascade's band.
                 let (mut shown, patches) = frames.cascades.overlay(i, &movers, eye, fwd, far);
                 // The trucks cast by rays with the ray-traced shadows (rt_shadows.rs).
-                if rt_live {
+                if rt_live && self.visuals.rt_shadows {
                     shown.retain(|&k| k >= truck_slots.len());
                 }
                 frames.cascades.cascades[i].drawn = if shown.is_empty() { Some(Vec::new()) } else { shadows::patches_to_restore(patches) };
@@ -4599,11 +4635,12 @@ pub(crate) fn material_vertex(mat: &Material, pos: [f32; 3], uv: [f32; 2], norma
     let color = std::array::from_fn(|k| ((vc[k] as u32 * mat.color[k] as u32) / 255) as u8);
     // A layer is under 256 (track_scene.rs `MAX_LAYERS`): bits 8 to 15 hold the alpha test and the emissive light.
     let layer = mat.texture.map(|t| t.layer).unwrap_or(0) & 0xff;
-    let lamp = match mat.lamp {
+    // The fourth value in the lamp bits identifies the stock cockpit selector, not a start lamp.
+    let lamp = if mat.gear_selector { 3 } else { match mat.lamp {
         None => 0,
         Some(StartLamp::Red) => 1,
         Some(StartLamp::Green) => 2,
-    };
+    } };
     let (lit, smooth) = match mat.lighting {
         Lighting::Unlit => (0, 0),
         Lighting::Flat => (1, 0),

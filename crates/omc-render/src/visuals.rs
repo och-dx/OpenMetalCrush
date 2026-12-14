@@ -52,12 +52,13 @@ pub struct RenderVisuals {
     /// rays hit (`RT_HIT`), the cut-outs' alpha too.
     pub rt_gi: bool,
     pub rt_reflections: bool,
+    pub rt_vehicle_lights: bool,
 }
 
 impl Default for RenderVisuals {
     /// The game's own picture, drawn straight to the window: what the menus' truck previews draw.
     fn default() -> Self {
-        RenderVisuals { on: Visuals::default(), light: false, aa: AaChoice::Off, render_scale: 1.0, weather_level: 0, box_grain: false, water_reflections: false, truck_reflections: false, pools: false, backdrops: false, weather: 0, rt_shadows: false, rt_ao: false, rt_gi: false, rt_reflections: false }
+        RenderVisuals { on: Visuals::default(), light: false, aa: AaChoice::Off, render_scale: 1.0, weather_level: 0, box_grain: false, water_reflections: false, truck_reflections: false, pools: false, backdrops: false, weather: 0, rt_shadows: false, rt_ao: false, rt_gi: false, rt_reflections: false, rt_vehicle_lights: false }
     }
 }
 
@@ -82,6 +83,7 @@ impl RenderVisuals {
             rt_ao: settings.rt_ao && settings.rt_shadows && enhanced,
             rt_gi: settings.rt_gi && settings.rt_shadows && enhanced,
             rt_reflections: settings.rt_reflections && settings.rt_shadows && enhanced,
+            rt_vehicle_lights: settings.rt_vehicle_lights && enhanced,
         }
     }
 
@@ -136,6 +138,9 @@ impl RenderVisuals {
                 d.push("RT_REFLECT");
             }
         }
+        if self.rt_vehicle_lights && self.pools {
+            d.push("RT_VEHICLE_LIGHTS");
+        }
         d
     }
 }
@@ -173,6 +178,18 @@ mod tests {
         let mirror = Settings { rt_shadows: true, rt_reflections: true, ..Default::default() };
         assert_eq!(RenderVisuals::from_settings(&mirror, true).defines(), ["RT_SHADOWS", "RT_HIT", "RT_REFLECT"]);
         assert!(RenderVisuals::from_settings(&Settings { rt_gi: true, rt_reflections: true, ..Default::default() }, true).defines().is_empty(), "both need the shadows");
+    }
+
+    #[test]
+    fn vehicle_lights_are_independent_and_only_compile_with_pools() {
+        let s = Settings { rt_vehicle_lights: true, ..Default::default() };
+        let mut v = RenderVisuals::from_settings(&s, true);
+        assert!(v.defines().is_empty());
+        v.pools = true;
+        assert_eq!(v.defines(), ["POOLS", "RT_VEHICLE_LIGHTS"]);
+        v.rt_shadows = true;
+        assert_eq!(v.defines(), ["POOLS", "RT_SHADOWS", "RT_VEHICLE_LIGHTS"]);
+        assert!(!RenderVisuals::from_settings(&s, false).rt_vehicle_lights);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! - With automatic shifting, braking while stopped or rolling backwards selects Reverse and the brake key then
 //!   drives; accelerating in Reverse selects first gear again. In a drag race this waits until the truck has passed
 //!   more than 3 course segments.
-//! - Without automatic shifting, releasing the accelerator leaves the throttle where it is (only braking clears it).
+//! - Local fix: manual shifting also ramps throttle down when the accelerator is released.
 //! - Steering keeps the shaped angle s. Each frame the linear angle 0.45 · (|s| / 0.45)^(1/e) is recovered with the
 //!   previous exponent, moved by dt′ while a turn key is held (and back towards 0 at 4 × dt′ when not), clamped to
 //!   ±0.45, and shaped again: s = sign · 0.45 · (|lin| / 0.45)^e, e = (1 + 0.25 · response) · clamp(|v_fwd| · 0.025,
@@ -45,6 +45,9 @@ pub struct ControlState {
     pub throttle: f64,
     pub brake_front: f64,
     pub brake_rear: f64,
+    /// Experimental local MTM handbrake, independent of the service brake.
+    pub handbrake: bool,
+    pub mtm_physics_enhancements: bool,
     /// Front steering angle, rad (positive right).
     pub steer: f64,
     pub rear_steer: f64,
@@ -99,6 +102,8 @@ pub fn create_control_state(gear: i32) -> ControlState {
         throttle: 0.0,
         brake_front: 0.0,
         brake_rear: 0.0,
+        handbrake: false,
+        mtm_physics_enhancements: true,
         steer: 0.0,
         rear_steer: 0.0,
         gear,
@@ -123,7 +128,7 @@ pub fn apply_keyboard(c: &mut ControlState, keys: &KeyInput, ctx: &ControlContex
         c.brake_front = 0.0;
         c.brake_rear = 0.0;
         c.throttle = min(1.0, c.throttle + up);
-    } else if c.gear != gear::REVERSE && ctx.auto_shift && c.throttle != 0.0 {
+    } else if (!ctx.auto_shift || c.gear != gear::REVERSE) && c.throttle != 0.0 {
         c.throttle = max(0.0, c.throttle - down);
     }
 

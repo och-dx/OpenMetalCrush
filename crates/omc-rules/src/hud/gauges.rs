@@ -21,6 +21,21 @@ pub fn gear_label(gear: i32) -> String {
     }
 }
 
+/// OMC's gear indicator palette, shared by the HUD and cockpit lamps.
+/// The number is the game's gear (1 Park, 2 Reverse, 3 Neutral).
+pub fn gear_color(gear: i32) -> [u8; 3] {
+    match gear {
+        2 => [255, 40, 40],
+        3 => [55, 255, 95],
+        _ => [255, 255, 255],
+    }
+}
+
+/// Scale a gear lamp's sRGB brightness without changing its hue.
+pub fn gear_brightness(color: [u8; 3], percent: u8) -> [u8; 3] {
+    color.map(|c| ((u16::from(c) * u16::from(percent.min(100)) + 50) / 100) as u8)
+}
+
 /// The speedometer's full scale and tick spacing: mph, kph.
 pub const SPEED_SCALE_MPH: (u32, u32) = (110, 10);
 pub const SPEED_SCALE_KPH: (u32, u32) = (180, 20);
@@ -133,6 +148,16 @@ mod tests {
         assert_eq!(gauge_angle(120.0, 214.5, 2.65, 110.0), gauge_angle(110.0, 214.5, 2.65, 110.0));
         assert!((kph_from_feet_per_second(88.0) - 96.56).abs() < 0.01);
         assert!(SPEED_SCALE_KPH.0 as f64 >= 110.0 * 1.609);
+    }
+
+    #[test]
+    fn gear_indicator_palette() {
+        assert_eq!(gear_color(1), [255; 3]);
+        assert_eq!(gear_color(2), [255, 40, 40]);
+        assert_eq!(gear_color(3), [55, 255, 95]);
+        for g in 4..=9 { assert_eq!(gear_color(g), [255; 3]); }
+        assert_eq!(gear_brightness(gear_color(1), 25), [64; 3]);
+        assert_eq!(gear_brightness(gear_color(3), 25), [14, 64, 24]);
     }
 
     #[test]

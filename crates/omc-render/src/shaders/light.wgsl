@@ -4,6 +4,9 @@
 // `sun_light` from here and `tone` before its fog, so it is lit and rolled off as the rest of the world is.
 #define_import_path omc::light
 #import omc::view::view
+#ifdef RT_VEHICLE_LIGHTS
+#import omc::view::vehicle_light_visibility
+#endif
 #import omc::tone::tone_curve
 
 const PI: f32 = 3.14159265;
@@ -94,7 +97,16 @@ fn pools_light(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
             let s = clamp(1.0 - r * r * r * r, 0.0, 1.0);
             fall *= s * s;
         }
+#ifdef RT_VEHICLE_LIGHTS
+        let strength = view.pool_at[i].w * spot * fall * max(dot(n, l), 0.0);
+        var visible = 1.0;
+        if cone.w > 0.5 && strength > 0.002 {
+            visible = vehicle_light_visibility(world, n, view.pool_at[i].xyz, view.pool_way[i].xyz);
+        }
+        sum += view.pool_colour[i].rgb * (strength * visible);
+#else
         sum += view.pool_colour[i].rgb * (view.pool_at[i].w * spot * fall * max(dot(n, l), 0.0));
+#endif
     }
     return sum;
 }

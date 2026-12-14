@@ -37,11 +37,15 @@ pub const ACTIONS: &[Action] = &[
     a("dashboard", "Dashboard"),
     a("hud", "Timing display"),
     a("fps", "FPS counter"),
-    // The game's four View keys (MONSTER_EXE_ANALYSIS.md 11).
-    a("viewLeft", "View Left"),
-    a("viewRight", "View Right"),
-    a("cameraUp", "View Forward"),
-    a("cameraDown", "View Back"),
+    // Separate continuous camera rotation from the forward/backward view shortcuts.
+    a("cameraUp", "Camera Up"),
+    a("cameraDown", "Camera Down"),
+    a("viewLeft", "Camera Left"),
+    a("viewRight", "Camera Right"),
+    a("viewForward", "View Forward"),
+    a("viewBackward", "View Backward"),
+    a("recenterCamera", "Recenter Camera"),
+    a("toggleMirror", "Toggle Rearview Mirror"),
     a("map", "Map"),
     a("mapZoomIn", "Map zoom in"),
     a("mapZoomOut", "Map zoom out"),
@@ -80,11 +84,15 @@ pub fn default_keys(id: &str) -> &'static [&'static str] {
         "fps" => &["KeyU"],
         // The game's Insert and Delete.
         "viewLeft" => &["Insert"],
-        "viewRight" => &["Delete"],
+        "viewRight" => &["End"],
+        "recenterCamera" => &["Delete"],
         // Held: the chase camera tilts (cameras.rs `CAMERA_PITCH_RATE`), as the game's keypad minus and plus.
         "cameraUp" => &["Minus", "NumpadSubtract"],
         "cameraDown" => &["Equal", "NumpadAdd"],
-        "map" => &["Tab", "KeyM"],
+        "viewForward" => &["Home"],
+        "viewBackward" => &["Backspace"],
+        "toggleMirror" => &["KeyM"],
+        "map" => &["Tab"],
         "mapZoomIn" => &["BracketRight"],
         "mapZoomOut" => &["BracketLeft"],
         "names" => &["KeyN"],
@@ -114,11 +122,13 @@ impl Bindings {
     }
 }
 
-/// The defaults with the player's changes on top; unknown actions and empty lists are ignored (`mergeBindings`).
+/// The defaults with the player's changes on top; unknown actions are ignored; empty lists explicitly unbind (`mergeBindings`).
 pub fn merge_bindings(saved: Option<&BTreeMap<String, Vec<String>>>) -> Bindings {
     let mut merged = BTreeMap::new();
     for action in ACTIONS {
-        let codes = saved.and_then(|s| s.get(action.id)).filter(|c| !c.is_empty());
+        let codes = saved.and_then(|s| s.get(action.id));
+        // Migrate the old default Delete binding when introducing camera recenter.
+        let codes = if action.id == "viewRight" && saved.and_then(|s| s.get("recenterCamera")).is_none() && codes.is_some_and(|c| c.len() == 1 && c[0] == "Delete") { None } else { codes };
         merged.insert(
             action.id,
             match codes {
@@ -126,6 +136,27 @@ pub fn merge_bindings(saved: Option<&BTreeMap<String, Vec<String>>>) -> Bindings
                 None => default_keys(action.id).iter().map(|c| c.to_string()).collect(),
             },
         );
+    }
+    // Old options saved every action, including the former Tab/M map default.
+    // Preserve custom assignments of M; migrate only the old default map pair.
+    if saved.and_then(|s| s.get("toggleMirror")).is_none() {
+        if let Some(map) = merged.get_mut("map") {
+            if map.len() == 2 && map.iter().any(|k| k == "Tab") && map.iter().any(|k| k == "KeyM") {
+                map.retain(|k| k != "KeyM");
+            }
+        }
+        if merged.iter().any(|(&id, keys)| id != "toggleMirror" && keys.iter().any(|k| k == "KeyM")) {
+            merged.insert("toggleMirror", Vec::new());
+        }
+    }
+    // Do not steal a custom key from a pre-14.10 control when adding new defaults.
+    for id in ["viewForward", "viewBackward"] {
+        if saved.is_none_or(|s| !s.contains_key(id)) {
+            let available: Vec<String> = merged[id].iter().filter(|key| {
+                !merged.iter().any(|(&other, keys)| other != id && keys.contains(key))
+            }).cloned().collect();
+            merged.insert(id, available);
+        }
     }
     Bindings(merged)
 }
@@ -180,7 +211,7 @@ mod tests {
         saved.insert("accelerate".to_string(), vec![]);
         saved.insert("bogus".to_string(), vec!["KeyZ".to_string()]);
         let m = merge_bindings(Some(&saved));
-        assert_eq!(m.keys("accelerate"), default_keys("accelerate"));
+        assert!(m.keys("accelerate").is_empty());
         assert_eq!(m.0.len(), ACTIONS.len());
     }
 
@@ -193,6 +224,36 @@ mod tests {
         saved.insert("teamChat".to_string(), vec!["KeyK".to_string()]);
         assert!(!merge_bindings(Some(&saved)).0.contains_key("teamChat"));
         assert_eq!(b.keys("chat"), ["Enter", "NumpadEnter"]);
+    }
+
+    #[test]
+    fn mirror_defaults_and_old_map_migration() {
+        let mut saved = BTreeMap::new();
+        saved.insert("map".to_string(), vec!["Tab".into(), "KeyM".into()]);
+        saved.insert("cameraUp".to_string(), vec!["Home".into()]);
+        let b = merge_bindings(Some(&saved));
+        assert_eq!(b.keys("map"), ["Tab"]);
+        assert_eq!(b.keys("toggleMirror"), ["KeyM"]);
+        assert_eq!(b.keys("cameraUp"), ["Home"]);
+        saved.insert("horn".to_string(), vec!["KeyM".into()]);
+        assert!(merge_bindings(Some(&saved)).keys("toggleMirror").is_empty());
+        saved.insert("toggleMirror".to_string(), vec!["KeyJ".into()]);
+        assert_eq!(merge_bindings(Some(&saved)).keys("toggleMirror"), ["KeyJ"]);
+    }
+
+    #[test]
+    fn camera_rotation_and_direction_bindings_are_independent() {
+        let defaults = merge_bindings(None);
+        assert_eq!(defaults.keys("cameraUp"), ["Minus", "NumpadSubtract"]);
+        assert_eq!(defaults.keys("cameraDown"), ["Equal", "NumpadAdd"]);
+        assert_eq!(defaults.keys("viewForward"), ["Home"]);
+        assert_eq!(defaults.keys("viewBackward"), ["Backspace"]);
+        let mut saved = BTreeMap::new();
+        saved.insert("cameraUp".into(), vec!["Home".into()]);
+        let migrated = merge_bindings(Some(&saved));
+        assert_eq!(migrated.keys("cameraUp"), ["Home"]);
+        assert!(migrated.keys("viewForward").is_empty());
+        assert_eq!(migrated.keys("viewBackward"), ["Backspace"]);
     }
 
     #[test]

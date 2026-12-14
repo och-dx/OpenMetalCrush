@@ -60,7 +60,9 @@ pub struct ViewKeys {
     pub camera_down: bool,
     /// Shift held (Z mode's zoom takes the tilt keys then).
     pub shift: bool,
-    /// Backspace held: look back.
+    /// View Forward held: centre the cockpit (external direction changes are press events).
+    pub look_forward: bool,
+    /// View Backward held in the cockpit; the replay also uses this for its temporary look back.
     pub look_back: bool,
 }
 
@@ -105,6 +107,8 @@ pub struct CameraRig {
     last_view: Option<u32>,
     pitch_by: f64,
     heading_by: f64,
+    cockpit_look: (f64, f64),
+    cockpit_back: bool,
     chase: ChaseCamera,
     pub look: CameraLook,
     fov: f64,
@@ -119,10 +123,6 @@ pub struct CameraRig {
     kept_turn: BTreeMap<u32, f64>,
     /// A view's tilt, turn or the wheel's zoom changed since `take_kept`.
     kept_changed: bool,
-}
-
-fn mat_vec(m: &[f64; 9], v: [f64; 3]) -> [f64; 3] {
-    [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
 }
 
 fn normalize(v: [f64; 3]) -> [f64; 3] {
@@ -140,7 +140,7 @@ impl CameraRig {
         let short = settings.short_view_cycle.as_ref().map(|list| short_views(Some(list))).unwrap_or_default();
         let view = saved_view.filter(|v| views.contains(v) || short.contains(v)).unwrap_or(views[2.min(views.len() - 1)]);
         let look = CameraLook::new(settings.look, None);
-        CameraRig { settings, view, target: 0, last_view: None, pitch_by: 0.0, heading_by: 0.0, chase: ChaseCamera::new(), look, fov: 60.0, replay_turn: 0.0, replay_zoom: 1.0, kept_tilt: BTreeMap::new(), kept_turn: BTreeMap::new(), kept_changed: false }
+        CameraRig { settings, view, target: 0, last_view: None, pitch_by: 0.0, heading_by: 0.0, cockpit_look: (0.0, 0.0), cockpit_back: false, chase: ChaseCamera::new(), look, fov: 60.0, replay_turn: 0.0, replay_zoom: 1.0, kept_tilt: BTreeMap::new(), kept_turn: BTreeMap::new(), kept_changed: false }
     }
 
     /// The tilt of each view and the wheel's zoom of each view kept from the last races (race.js `keptTilt`,
@@ -171,7 +171,13 @@ impl CameraRig {
     /// The tilt kept for a view, held to the pitches it allows (`keptTilt`); 0 for none.
     fn kept_tilt_of(&self, mode: u32) -> f64 {
         let (Some(base), Some(kept)) = (camera_mode(mode).map(|m| m.pitch), self.kept_tilt.get(&mode)) else { return 0.0 };
-        kept.clamp(CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base)
+        if matches!(mode, 3 | 4) {
+            // Fixed cameras turn their gaze rather than orbiting the truck.
+            let limit = crate::camera_look::LOOK_PITCH_MAX / std::f64::consts::TAU * 65536.0;
+            kept.clamp(-limit, limit)
+        } else {
+            kept.clamp(CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base)
+        }
     }
 
     /// The chase camera starts afresh (replay.js `chase.reset()`: another truck watched).
@@ -180,6 +186,36 @@ impl CameraRig {
     }
 
     /// The view is placed as if newly picked on the next frame (replay.js `lastView = -1`: the free camera put away).
+    pub fn recenter_camera(&mut self) {
+        self.pitch_by = 0.0;
+        self.heading_by = 0.0;
+        self.cockpit_look = (0.0, 0.0);
+        self.cockpit_back = false;
+        self.kept_tilt.remove(&self.view);
+        self.kept_turn.remove(&self.view);
+        self.look.reset();
+        self.look.set_back(false);
+        self.chase.reset();
+        self.kept_changed = true;
+    }
+
+    /// A forward/backward press selects the absolute direction, independent of the orbit controls.
+    /// Chase cameras keep their height and distance; even a normally side-facing view can face forward/back.
+    pub fn select_direction(&mut self, back: bool) {
+        if self.view == 0 {
+            self.cockpit_look = (0.0, 0.0);
+            self.cockpit_back = back;
+            return;
+        }
+        let Some(mode) = camera_mode(self.view) else { return };
+        self.heading_by = (if back { PI } else { 0.0 }) - angle(mode.offset);
+        self.kept_turn.insert(self.view, self.heading_by);
+        self.kept_changed = true;
+        self.look.reset();
+        self.look.set_back(false);
+        self.chase.reset();
+    }
+
     pub fn reset_view(&mut self) {
         self.last_view = None;
     }
@@ -222,7 +258,7 @@ impl CameraRig {
     /// Tilt the chase camera while Camera up or down is held (or the pad's right stick), at the game's rate.
     fn tilt(&mut self, keys: ViewKeys, pad_tilt: f64, dt: f64) {
         let Some(base) = camera_mode(self.view).map(|m| m.pitch) else { return };
-        if dt <= 0.0 || keys.shift {
+        if self.view == 0 || dt <= 0.0 || keys.shift {
             return;
         }
         let mut way = (keys.camera_up as i32 - keys.camera_down as i32) as f64;
@@ -235,7 +271,13 @@ impl CameraRig {
         if way == 0.0 {
             return;
         }
-        self.pitch_by = (self.pitch_by + way * CAMERA_TILT_RATE * dt).clamp(CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base);
+        let (min, max) = if matches!(self.view, 3 | 4) {
+            let limit = crate::camera_look::LOOK_PITCH_MAX / std::f64::consts::TAU * 65536.0;
+            (-limit, limit)
+        } else {
+            (CAMERA_PITCH_MIN - base, CAMERA_PITCH_MAX - base)
+        };
+        self.pitch_by = (self.pitch_by + way * CAMERA_TILT_RATE * dt).clamp(min, max);
         // Kept for this view in the next races, as the wheel's zoom is (the game's sticky view keeps one view's pitch,
         // 0x52b780).
         self.kept_tilt.insert(self.view, self.pitch_by.round());
@@ -243,11 +285,14 @@ impl CameraRig {
     }
 
     /// View Left and View Right turn the chase camera round the truck, a quarter turn a second (`0x52cd90`).
-    fn turn(&mut self, keys: ViewKeys, dt: f64) {
-        if dt <= 0.0 || !camera_mode(self.view).is_some_and(|m| m.dist > 0.0) {
+    fn turn(&mut self, keys: ViewKeys, pad_turn: f64, dt: f64) {
+        if dt <= 0.0 || self.view == 0 || camera_mode(self.view).is_none() {
             return;
         }
-        let way = (keys.view_left as i32 - keys.view_right as i32) as f64;
+        let key_way = (keys.view_left as i32 - keys.view_right as i32) as f64;
+        let way = if key_way != 0.0 { key_way } else { -pad_turn };
+        // For fixed cameras the input rotates the gaze, not the eye's position around the truck.
+        let way = if matches!(self.view, 3 | 4) { -way } else { way };
         if way != 0.0 {
             self.heading_by = (self.heading_by + way * angle(CAMERA_PITCH_RATE) * dt.min(0.1)) % (PI * 2.0);
             self.kept_turn.insert(self.view, self.heading_by);
@@ -255,21 +300,34 @@ impl CameraRig {
         }
     }
 
-    /// The head's turn in the cockpit (game angle units, `0x4ec530`): View Back (or Backspace) 0x8000, View Right
-    /// 0x4000, View Left 0xc000, held; Left over Right over Back.
-    pub fn cockpit_turn(&self, keys: ViewKeys) -> f64 {
+    /// The cockpit's rear-view shortcut and the separate smooth head offsets, in radians.
+    pub fn cockpit_angles(&self) -> (f64, (f64, f64)) {
+        (if self.cockpit_back { PI } else { 0.0 }, self.cockpit_look)
+    }
+
+    /// The original 2D dashboard only has four pictures; choose the nearest of those panels.
+    pub fn cockpit_panel_turn(&self) -> u32 {
         if self.view != 0 {
-            return 0.0;
+            return 0;
         }
-        if keys.view_left {
-            0xc000 as f64
-        } else if keys.view_right {
-            0x4000 as f64
-        } else if keys.camera_down || self.look.back() {
-            0x8000 as f64
-        } else {
-            0.0
+        let (turn, (yaw, _)) = self.cockpit_angles();
+        (((turn + yaw) / (PI / 2.0)).round() as i32).rem_euclid(4) as u32 * 0x4000
+    }
+
+    fn step_cockpit(&mut self, keys: ViewKeys, pad_tilt: f64, pad_turn: f64, dt: f64) {
+        if keys.look_forward || keys.look_back {
+            // The explicit rear view is momentary; it does not inherit any previous head offset.
+            self.cockpit_back = keys.look_back && !keys.look_forward;
+            self.cockpit_look = (0.0, 0.0);
+            return;
         }
+        self.cockpit_back = false;
+        let x = (keys.view_right as i32 - keys.view_left as i32) as f64;
+        let y = (keys.camera_up as i32 - keys.camera_down as i32) as f64;
+        let y = if self.settings.tilt_swap { -y } else { y };
+        let stick = (if keys.view_left || keys.view_right { x } else { pad_turn },
+            if !keys.shift && (keys.camera_up || keys.camera_down) { y } else { pad_tilt });
+        self.cockpit_look = crate::cockpit3d::step_cockpit_look(self.cockpit_look, Some(stick), dt);
     }
 
     /// The mouse moved: look round, on the views that are not the cockpit, BlimpCam or RaceCam.
@@ -288,11 +346,17 @@ impl CameraRig {
 
     /// Places the camera for this frame (`placeCamera`).
     pub fn frame(&mut self, p: &WatchedTruck, keys: ViewKeys, pad_tilt: f64, dt: f64, world: &CameraWorld) -> CameraView {
+        self.frame_with_pad_turn(p, keys, pad_tilt, 0.0, dt, world)
+    }
+
+    pub fn frame_with_pad_turn(&mut self, p: &WatchedTruck, keys: ViewKeys, pad_tilt: f64, pad_turn: f64, dt: f64, world: &CameraWorld) -> CameraView {
         let base_fov = fov_base(self.settings.chase_fov);
         if self.last_view != Some(self.view) {
             self.last_view = Some(self.view);
             self.pitch_by = self.kept_tilt_of(self.view);
-            self.heading_by = if camera_mode(self.view).is_some_and(|m| m.dist > 0.0) { self.kept_turn.get(&self.view).copied().unwrap_or(0.0) } else { 0.0 };
+            self.heading_by = if self.view != 0 { self.kept_turn.get(&self.view).copied().unwrap_or(0.0) } else { 0.0 };
+            self.cockpit_look = (0.0, 0.0);
+            self.cockpit_back = false;
             self.look.reset();
             if !camera_mode(self.view).is_some_and(|m| m.dist > 0.0) {
                 self.chase.reset();
@@ -300,20 +364,15 @@ impl CameraRig {
             self.fov = fov_for(self.view, base_fov);
         }
         self.tilt(keys, pad_tilt, dt);
-        self.turn(keys, dt);
+        self.turn(keys, pad_turn, dt);
         self.look.set_back(keys.look_back);
         self.look.step(dt);
         if self.view == 0 {
-            // The cockpit: the eye 4 ft up and 1 ft ahead of the truck's origin, turning with the whole body
-            // (0x553cf0), the head turned by the View keys.
-            let e = mat_vec(&p.matrix, COCKPIT_EYE);
-            let t = angle(self.cockpit_turn(keys));
-            return CameraView {
-                position: [p.pos[0] + e[0], p.pos[1] + e[1], p.pos[2] + e[2]],
-                forward: mat_vec(&p.matrix, [t.sin(), 0.0, t.cos()]),
-                up: mat_vec(&p.matrix, [0.0, 1.0, 0.0]),
-                fov_deg: self.fov,
-            };
+            // The fallback cockpit and the 3D cockpit share exactly the same head motion.
+            self.step_cockpit(keys, pad_tilt, pad_turn, dt);
+            let (turn, (yaw, pitch)) = self.cockpit_angles();
+            let eye = crate::cockpit3d::cockpit_camera(&p.matrix, p.pos, COCKPIT_EYE, turn, yaw, pitch);
+            return CameraView { position: eye.position, forward: eye.forward, up: eye.up, fov_deg: self.fov };
         }
         let mode = self.view;
         let stood = match mode {
@@ -328,7 +387,7 @@ impl CameraRig {
             // These two stand still and frame the truck: the mouse turns their gaze and the wheel changes their lens.
             Some(s) => (
                 s.position,
-                turned_target(s.position, s.target, self.look.yaw(), self.look.pitch()),
+                turned_target(s.position, s.target, self.heading_by + self.look.yaw(), angle(self.pitch_by) + self.look.pitch()),
                 Some(s.zoom.unwrap_or(1.0) * self.look.zoom(mode)),
             ),
             None => {
@@ -447,8 +506,22 @@ mod tests {
         let v = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
         assert_eq!(v.position, [100.0, 14.0, 101.0]);
         assert_eq!(v.forward, [0.0, 0.0, 1.0]);
-        let right = rig.frame(&truck(), ViewKeys { view_right: true, ..Default::default() }, 0.0, 0.016, &world);
-        assert!((right.forward[0] - 1.0).abs() < 1e-9);
+        let right = rig.frame(&truck(), ViewKeys { view_right: true, ..Default::default() }, 0.0, 0.1, &world);
+        assert!(right.forward[0] > 0.0);
+        let up = rig.frame(&truck(), ViewKeys { camera_up: true, ..Default::default() }, 0.0, 0.25, &world);
+        assert!(up.forward[1] > 0.0 && up.forward[2] > 0.0, "Camera Up is not the forward/back shortcut");
+        let down = rig.frame(&truck(), ViewKeys { camera_down: true, ..Default::default() }, 0.0, 0.25, &world);
+        assert!(down.forward[1] < 0.0 && down.forward[2] > 0.0, "Camera Down does not look backwards");
+        let back = rig.frame_with_pad_turn(&truck(), ViewKeys { look_back: true, ..Default::default() }, 1.0, 1.0, 0.016, &world);
+        assert!(back.forward[2] < -0.999999);
+        assert_eq!(rig.cockpit_panel_turn(), 0x8000);
+        let released = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
+        assert_eq!(released.forward, [0.0, 0.0, 1.0]);
+        let half = rig.frame_with_pad_turn(&truck(), ViewKeys::default(), 0.0, 0.5, 0.25, &world);
+        let held = rig.frame_with_pad_turn(&truck(), ViewKeys::default(), 0.0, 0.5, 0.25, &world);
+        assert_eq!(half, held);
+        let front = rig.frame_with_pad_turn(&truck(), ViewKeys { look_forward: true, ..Default::default() }, 0.0, 0.5, 0.016, &world);
+        assert_eq!(front.forward, [0.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -462,6 +535,35 @@ mod tests {
         assert!(up.position[1] > v.position[1]);
         rig.step_truck(-1, 8);
         assert_eq!(rig.target, 7);
+    }
+
+    #[test]
+    fn external_direction_shortcuts_latch_and_keep_the_camera_height() {
+        let flat = |_: f64, _: f64| 0.0;
+        let world = CameraWorld { height: &flat, straights: &[], centroid: None, surfaces: None };
+        let mut rig = CameraRig::new(RigSettings { camera_system: "mtm2".into(), ..Default::default() }, Some(5));
+        rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
+        rig.frame(&truck(), ViewKeys { camera_up: true, ..Default::default() }, 0.0, 0.1, &world);
+        let pitch = rig.pitch_by;
+        rig.select_direction(false);
+        let forward = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
+        assert!(forward.position[2] < truck().pos[2]);
+        assert_eq!(rig.pitch_by, pitch);
+        rig.select_direction(true);
+        let backward = rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
+        assert!(backward.position[2] > truck().pos[2]);
+        for _ in 0..120 {
+            rig.frame(&truck(), ViewKeys::default(), 0.0, 0.016, &world);
+        }
+        assert_eq!(rig.pitch_by, pitch);
+        assert_eq!(rig.heading_by, 0.0, "the front view remains facing backwards");
+        rig.frame_with_pad_turn(&truck(), ViewKeys::default(), 0.0, 1.0, 0.1, &world);
+        let heading = rig.heading_by;
+        assert_ne!(heading, 0.0);
+        rig.frame(&truck(), ViewKeys::default(), 0.0, 1.0, &world);
+        assert_eq!(rig.heading_by, heading, "the external orbit stays where it was left");
+        rig.recenter_camera();
+        assert_eq!((rig.heading_by, rig.pitch_by), (0.0, 0.0));
     }
 
     /// "Inertia widens the lens" opens Z mode's Inertia view (10) as the truck speeds up, and only that view: the EVO

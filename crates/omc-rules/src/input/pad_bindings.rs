@@ -40,6 +40,11 @@ pub fn pad_button_label(i: usize) -> String {
 /// The actions read by the driving input itself (gamepad.rs), not as keys.
 pub const PAD_DRIVE_ACTIONS: [&str; 5] = ["shiftUp", "shiftDown", "handbrake", "zoomIn", "zoomOut"];
 
+/// The app reads these directly so that pad camera buttons work independently of keyboard assignments.
+pub const PAD_CAMERA_ACTIONS: [&str; 7] = [
+    "viewLeft", "viewRight", "cameraUp", "cameraDown", "viewForward", "viewBackward", "recenterCamera",
+];
+
 /// The actions a button can be given: the keys' actions less the sticks' and triggers', and the zoom (`PAD_ACTIONS`).
 pub fn pad_actions() -> Vec<&'static str> {
     const NOT_ON_BUTTONS: [&str; 5] = ["accelerate", "brake", "left", "right", "chat"];
@@ -57,6 +62,7 @@ pub fn default_pad_buttons(id: &str) -> &'static [usize] {
         "handbrake" => &[pad::DOWN],
         "helicopter" => &[pad::Y],
         "camera" => &[pad::X],
+        "recenterCamera" => &[pad::RS],
         "dashboard" => &[pad::A],
         "map" => &[pad::B],
         "pause" => &[pad::START],
@@ -157,6 +163,23 @@ mod tests {
         assert_eq!(keys.get(&pad::B), Some(&"map"));
         assert_eq!(keys.get(&pad::START), Some(&"pause"));
         assert_eq!(keys.get(&pad::RB), None);
+    }
+
+    #[test]
+    fn camera_direction_buttons_can_be_assigned_independently() {
+        let saved = bind_pad_button(None, "viewBackward", pad::LS);
+        let saved = bind_pad_button(Some(&saved), "viewForward", pad::BACK);
+        let b = merge_pad_bindings(Some(&saved));
+        assert_eq!(b.buttons("viewBackward"), [pad::LS]);
+        assert_eq!(b.buttons("viewForward"), [pad::BACK]);
+        assert_eq!(b.buttons("recenterCamera"), [pad::RS]);
+        assert_eq!(b.buttons("cameraDown"), []);
+        let before = vec![false; 17];
+        let mut held = before.clone();
+        held[pad::LS] = true;
+        assert!(pad_held(&held, b.buttons("viewBackward")));
+        assert_eq!(pad_key_changes(&b, &before, &held), [("viewBackward", true)]);
+        assert_eq!(pad_key_changes(&b, &held, &before), [("viewBackward", false)]);
     }
 
     #[test]

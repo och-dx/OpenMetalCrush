@@ -132,6 +132,7 @@ pub struct Vegetation {
     chunks: Vec<VegChunk>,
     /// Each chunk's shift now (scene x, z) and whether it is drawn.
     now: Vec<([f32; 2], bool)>,
+    shift_upload: Vec<[f32; 4]>,
     world_ft: f32,
     wraps: bool,
     pub bytes: u64,
@@ -259,6 +260,7 @@ impl Vegetation {
             draws,
             chunks,
             now: vec![([f32::NAN; 2], false); n],
+            shift_upload: Vec::new(),
             world_ft: if scene.world_ft > 0.0 { scene.world_ft } else { 8192.0 },
             wraps: scene.wraps,
             bytes: ((n + 1) * 16 + (scene.layers.len() + 1) * 16) as u64,
@@ -270,6 +272,8 @@ impl Vegetation {
     pub fn frame(&mut self, q: &wgpu::Queue, eye: [f32; 3]) -> bool {
         let (ex, ez) = (eye[0], eye[2]);
         let mut moved = false;
+        self.shift_upload.clear();
+        let mut first = 0usize;
         if self.shadow.is_some() {
             q.write_buffer(&self.shifts, self.chunks.len() as u64 * 16, bytemuck::cast_slice(&[eye[0], eye[1], eye[2], 0.0]));
         }
@@ -280,11 +284,19 @@ impl Vegetation {
             let visible = edge <= c.reach;
             let (was, shown) = self.now[k];
             if was != shift {
-                q.write_buffer(&self.shifts, k as u64 * 16, bytemuck::cast_slice(&[shift[0], shift[1], 0.0, 0.0]));
+                if !self.shift_upload.is_empty() && first + self.shift_upload.len() != k {
+                    q.write_buffer(&self.shifts, first as u64 * 16, bytemuck::cast_slice(&self.shift_upload));
+                    self.shift_upload.clear();
+                }
+                if self.shift_upload.is_empty() { first = k; }
+                self.shift_upload.push([shift[0], shift[1], 0.0, 0.0]);
                 moved = true;
             }
             moved |= shown != visible;
             self.now[k] = (shift, visible);
+        }
+        if !self.shift_upload.is_empty() {
+            q.write_buffer(&self.shifts, first as u64 * 16, bytemuck::cast_slice(&self.shift_upload));
         }
         moved
     }

@@ -1109,6 +1109,8 @@ pub struct World {
     pub world_ft: f64,
     pub rules: Mtm2Rules,
     pub physics: PhysicsModel,
+    pub mtm_handbrake: bool,
+    pub mtm_physics_enhancements: bool,
     /// 4x4 Evolution's rules under its physics (`rules` is their `base`).
     pub evo_rules: Option<EvoRules>,
     /// The CPR Skill Level's aids for the player (Options, Advanced; game/cpr-driver.js `cprAids`).
@@ -1323,6 +1325,10 @@ pub struct Session {
     ext_touches: Vec<(usize, usize)>,
     ext_held: Vec<bool>,
     scratch_grounds: Vec<(usize, Near)>,
+    scratch_listed: Vec<usize>,
+    scratch_box_pairs: PairBuffers,
+    scratch_laps: Vec<u32>,
+    scratch_segments: Vec<usize>,
     /// Loose Wheels' runtime, a mutator beside any mode (`createMutatorSession`), and the loose boxes the runtimes throw
     /// (Combat's and Loose Wheels' lost wheels, the JS's `movableBoxes`): listed, stepped and met as the level's are,
     /// after them, the mode's before the mutator's.
@@ -1755,6 +1761,8 @@ impl Session {
             world_ft,
             rules,
             physics,
+            mtm_handbrake: init.mtm_handbrake.unwrap_or(true),
+            mtm_physics_enhancements: init.mtm_physics_enhancements.unwrap_or(true),
             evo_rules,
             cpr_player_aids: cpr_aids(init.cpr_skill.as_deref()),
             ai_behaviour,
@@ -2219,6 +2227,10 @@ impl Session {
             scratch_near: Vec::new(),
             scratch_positions: Vec::new(),
             scratch_grounds: Vec::new(),
+            scratch_listed: Vec::new(),
+            scratch_box_pairs: PairBuffers::default(),
+            scratch_laps: Vec::new(),
+            scratch_segments: Vec::new(),
             extension: None,
             net_authority: init.net.as_ref().and_then(|n| n.authority.clone()),
             out_of_race,
@@ -3317,7 +3329,7 @@ impl Session {
             }
         }
         if self.before.len() < self.stirring.len() * 6 {
-            self.before = vec![0.0; self.stirring.len() * 12];
+            self.before.resize(self.stirring.len() * 12, 0.0);
         }
         for (j, &k) in self.stirring.iter().enumerate() {
             pose_into(&self.level_boxes[k], &mut self.before, j * 6);
@@ -3481,10 +3493,12 @@ impl Session {
     fn race_step(&mut self) {
         let dt = self.world.step;
         let race = self.race.as_mut().expect("a race");
-        let laps_before: Vec<u32> = race.trucks.iter().map(|rt| rt.laps).collect();
+        self.scratch_laps.clear();
+        self.scratch_laps.extend(race.trucks.iter().map(|rt| rt.laps));
         // The missed-checkpoint helicopter is decided here, not in the race rules, so a racer can drive back through
         // the gate; the segment each truck was on is the one the rules would lift it toward.
-        let segment_before: Vec<usize> = self.trucks.iter().map(|t| t.state.ap.segment).collect();
+        self.scratch_segments.clear();
+        self.scratch_segments.extend(self.trucks.iter().map(|t| t.state.ap.segment));
         // Each truck's recovery context follows its segment, as the rules' own call kept it.
         if race_started(race) && race.summit.is_none() {
             let env = Env { world: &self.world, boxes: &self.level_boxes, meta: &self.box_meta, reversed: self.reversed, obstacle_grid: None };
@@ -3513,7 +3527,7 @@ impl Session {
                     _ => crate::miss_hold::near_checkpoint(pos, &cp.detector.pos, cp.detector.radius, r),
                 }
             });
-            let (hold, report) = crate::miss_hold::update_miss_hold(self.miss_holds[i], rt.state == 3, rt.checkpoint, near, segment_before[i]);
+            let (hold, report) = crate::miss_hold::update_miss_hold(self.miss_holds[i], rt.state == 3, rt.checkpoint, near, self.scratch_segments[i]);
             self.miss_holds[i] = hold;
             if let (Some(segment), false) = (report, rt.player) {
                 missed_checkpoint(&env, &mut self.trucks[i], segment);
@@ -3521,7 +3535,7 @@ impl Session {
         }
         // The game's `bonusLaps` (0x485afc): a lap closed in first place is a lap led, for the points.
         for (i, rt) in race.trucks.iter().enumerate() {
-            if rt.laps > laps_before[i] && rt.place == 1 {
+            if rt.laps > self.scratch_laps[i] && rt.place == 1 {
                 self.laps_led[i] += 1;
             }
         }
@@ -3698,19 +3712,20 @@ impl Session {
             shift_up: self.keys.shift_up,
             shift_down: self.keys.shift_down,
         };
+        let mtm = matches!(w.physics, PhysicsModel::Mtm2 | PhysicsModel::Cp4);
+        t.state.controls.mtm_physics_enhancements = !mtm || w.mtm_physics_enhancements;
         apply_keyboard(&mut t.state.controls, &keys, &ctx);
         if let Some(j) = joystick {
             apply_joystick(&mut t.state.controls, j, &ctx);
         }
-        // An Evolution truck's handbrake: under its own physics the game's (rear brakes locked, rear grip a tenth);
-        // under MTM physics the rear brakes locked.
-        if t.evo_vehicle {
-            let handbrake = self.keys.handbrake || joystick_handbrake;
-            match &mut t.model {
-                TruckModel::Evo(p) => p.state.handbrake = handbrake,
-                _ if handbrake => t.state.controls.brake_rear = 1.0,
-                _ => {}
-            }
+        // Local experimental extension: enable the existing handbrake input for MTM physics too.
+        let handbrake = self.keys.handbrake || joystick_handbrake;
+        t.state.controls.handbrake = handbrake && go && matches!(&t.model, TruckModel::Mtm2)
+            && (!mtm || w.mtm_handbrake);
+        match &mut t.model {
+            TruckModel::Evo(p) => p.state.handbrake = handbrake,
+            TruckModel::Cpr(_) if handbrake && go => t.state.controls.brake_rear = 1.0,
+            _ => {}
         }
         // The Drive Mode key (0x489a90): the transfer case 2WD, 4WD High, 4WD Low and round, under Evo physics; a
         // vehicle without four-wheel drive (drive_type 0) stays in 2WD.
@@ -4249,6 +4264,10 @@ impl Session {
                 }
             }
             TruckModel::Mtm2 => {
+                if matches!(w.physics, PhysicsModel::Mtm2 | PhysicsModel::Cp4) {
+                    t.state.controls.mtm_physics_enhancements = w.mtm_physics_enhancements;
+                    if !w.mtm_handbrake { t.state.controls.handbrake = false; }
+                }
                 step_truck(&mut t.state, &t.params, &ctx, dt);
             }
         }
@@ -4908,7 +4927,8 @@ impl Session {
         let rules_owned = self.world.rules.clone();
         let mut grounds = std::mem::take(&mut self.scratch_grounds);
         grounds.clear();
-        let mut listed = Vec::new();
+        let mut listed = std::mem::take(&mut self.scratch_listed);
+        listed.clear();
         for ti in 0..n {
             self.trucks[ti].near.clear();
             if self.trucks[ti].state.heli_timer > 0.0 {
@@ -5048,6 +5068,7 @@ impl Session {
         // (worker/box-pairs.js): only the pairs that can meet, in the full loops' order.
         self.box_pairs_step(&grounds);
         self.scratch_grounds = grounds;
+        self.scratch_listed = listed;
     }
 
     fn box_pairs_step(&mut self, grounds: &[(usize, Near)]) {
@@ -5062,8 +5083,16 @@ impl Session {
             };
             (sb.pos, sb.radius, sb.dynamic)
         };
-        let mut moving: Vec<PairRef> = Vec::new();
-        let mut still: Vec<PairRef> = Vec::new();
+        let mut buffers = std::mem::take(&mut self.scratch_box_pairs);
+        buffers.clear();
+        self.box_pairs_with_buffers(grounds, &mut buffers, dt, pos_r);
+        self.scratch_box_pairs = buffers;
+    }
+
+    fn box_pairs_with_buffers(&mut self, grounds: &[(usize, Near)], buffers: &mut PairBuffers, dt: f64,
+        pos_r: impl Fn(&Session, PairRef) -> ([f64; 3], f64, bool),
+    ) {
+        let PairBuffers { moving, still, near, mp, sp, pairs } = buffers;
         if self.world.chain_fast {
             // The list's still boxes that matter are those within a mover's reach.
             let with_grounds: &[(usize, Near)] = if self.chain.list_any { grounds } else { &[] };
@@ -5086,8 +5115,7 @@ impl Session {
                 return;
             }
             let lc = self.world.list_cells;
-            let mut near: Vec<usize> = Vec::new();
-            for m in moving.clone() {
+            for &m in moving.iter() {
                 let (p, r, _) = pos_r(self, m);
                 let found = Session::still_around(&mut self.chain, lc, p[0], p[2], r, false);
                 for o in found {
@@ -5096,10 +5124,9 @@ impl Session {
                     }
                 }
             }
-            let mut level: Vec<usize> = near;
-            level.extend(self.chain.listed_live.iter().copied().filter(|&k| !self.level_boxes[k].dynamic));
-            level.sort_unstable();
-            still.extend(level.into_iter().map(PairRef::Level));
+            near.extend(self.chain.listed_live.iter().copied().filter(|&k| !self.level_boxes[k].dynamic));
+            near.sort_unstable();
+            still.extend(near.iter().copied().map(PairRef::Level));
             still.extend((0..self.loose.len()).filter(|&k| !self.loose[k].sim.dynamic).map(PairRef::Loose));
             for &(ti, x) in with_grounds {
                 if !pos_r(self, PairRef::Other(ti, x)).2 {
@@ -5147,14 +5174,13 @@ impl Session {
             let (p, r, _) = pos_r(s, b);
             PairBox { x: p[0], z: p[2], radius: r }
         };
-        let mp: Vec<PairBox> = moving.iter().map(|&b| pb(self, b)).collect();
-        let sp: Vec<PairBox> = still.iter().map(|&b| pb(self, b)).collect();
+        mp.extend(moving.iter().map(|&b| pb(self, b)));
+        sp.extend(still.iter().map(|&b| pb(self, b)));
         let mut scratch = std::mem::take(&mut self.box_pairs);
         let rules = self.world.rules.clone();
-        let mut pairs: Vec<(usize, usize, bool)> = Vec::new();
-        for_each_box_pair(&mp, &sp, &mut scratch, |i, j, s| pairs.push((i, j, s)));
+        for_each_box_pair(mp, sp, &mut scratch, |i, j, s| pairs.push((i, j, s)));
         self.box_pairs = scratch;
-        for (i, j, is_still) in pairs {
+        for &(i, j, is_still) in pairs.iter() {
             let a = moving[i];
             let b = if is_still { still[j] } else { moving[j] };
             self.collide_box_pair(a, b, dt, &rules);
@@ -5204,6 +5230,28 @@ enum PairRef {
     Other(usize, Near),
     /// A wall only the mode's special box meets (`ExtensionRuntime::special_walls`).
     Special(usize),
+}
+
+// Reused per-step broad-phase buffers; pair generation and resolution order are unchanged.
+#[derive(Default)]
+struct PairBuffers {
+    moving: Vec<PairRef>,
+    still: Vec<PairRef>,
+    near: Vec<usize>,
+    mp: Vec<PairBox>,
+    sp: Vec<PairBox>,
+    pairs: Vec<(usize, usize, bool)>,
+}
+
+impl PairBuffers {
+    fn clear(&mut self) {
+        self.moving.clear();
+        self.still.clear();
+        self.near.clear();
+        self.mp.clear();
+        self.sp.clear();
+        self.pairs.clear();
+    }
 }
 
 // ---- Multiplayer (docs/MULTIPLAYER.md, MONSTER_EXE_ANALYSIS.md 14.4) ----
@@ -6501,7 +6549,7 @@ impl Session {
         let x = m[0] * dx + m[3] * dy + m[6] * dz;
         let z = m[2] * dx + m[5] * dy + m[8] * dz;
         let f = *footprint.get_or_insert_with(|| {
-            let pts: Vec<[f64; 3]> = if params.scrape_points.is_empty() { params.hubs.to_vec() } else { params.scrape_points.clone() };
+            let pts: &[[f64; 3]] = if params.scrape_points.is_empty() { &params.hubs } else { &params.scrape_points };
             let ext = |k: usize, lo: bool| pts.iter().map(|p| p[k]).fold(if lo { f64::INFINITY } else { f64::NEG_INFINITY }, if lo { min } else { max });
             [ext(0, true) - 1.0, ext(0, false) + 1.0, ext(2, true) - 1.0, ext(2, false) + 1.0]
         });

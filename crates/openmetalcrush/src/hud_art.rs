@@ -36,6 +36,7 @@ pub struct CockpitArt {
     pub panels: HashMap<&'static str, SpriteImage>,
     pub wheel: HashMap<String, SpriteImage>,
     pub shifter: HashMap<&'static str, SpriteImage>,
+    pub shifter_backlit: HashMap<&'static str, SpriteImage>,
     pub shift_light: Option<SpriteImage>,
     pub mirror: Option<SpriteImage>,
     /// ring, arrowGreen, arrowRed, dotGreen, dotRed.
@@ -112,6 +113,73 @@ fn stem_of(name: &str) -> String {
     upper.strip_suffix(".RAW").unwrap_or(&upper).to_string()
 }
 
+/// The 2D shifter's old red highlight, separated from static red artwork by comparing all six frames.
+fn red_signal(px: &[u8]) -> u8 {
+    if px[3] < 128 || px[0] < 65 { return 0; }
+    px[0].saturating_sub(px[1].max(px[2]))
+}
+
+fn recolor_shifter(
+    shaded: &HashMap<&'static str, SpriteImage>,
+    source: &HashMap<&'static str, SpriteImage>,
+) -> (HashMap<&'static str, SpriteImage>, HashMap<&'static str, SpriteImage>) {
+    use omc_rules::cockpit3d::GEAR_KEYS;
+    use omc_rules::hud::gauges::gear_color;
+    let Some(first) = source.get("P") else { return (shaded.clone(), shaded.clone()); };
+    let n = first.rgba.len();
+    // Do not guess at the highlight's location if a custom cockpit lacks any of its frames.
+    if GEAR_KEYS.iter().any(|k| source.get(*k).is_none_or(|img| img.rgba.len() != n || img.width != first.width || img.height != first.height)
+        || shaded.get(*k).is_none_or(|img| img.rgba.len() != n || img.width != first.width || img.height != first.height)) {
+        return (shaded.clone(), shaded.clone());
+    }
+    let mut masks = vec![None; n / 4];
+    let mut peaks = [0u8; 6];
+    for (i, mask) in masks.iter_mut().enumerate() {
+        let mut signals = [0u8; 6];
+        for (g, key) in GEAR_KEYS.iter().enumerate() {
+            signals[g] = red_signal(&source[*key].rgba[4 * i..4 * i + 4]);
+        }
+        if let Some((g, &best)) = signals.iter().enumerate().max_by_key(|(_, v)| *v) {
+            let other = signals.iter().enumerate().filter(|(j, _)| *j != g).map(|(_, &v)| v).max().unwrap_or(0);
+            let strength = best.saturating_sub(other);
+            if best >= 45 && strength >= 32 {
+                *mask = Some((g, strength));
+                peaks[g] = peaks[g].max(strength);
+            }
+        }
+    }
+    let mut day = HashMap::new();
+    let mut night = HashMap::new();
+    for (g, key) in GEAR_KEYS.into_iter().enumerate() {
+        let img = &shaded[key];
+        let mut active = img.rgba.as_ref().clone();
+        for (i, &mask) in masks.iter().enumerate() {
+            let Some((legend, strength)) = mask else { continue; };
+            if legend != g { continue; }
+            let start = i * 4;
+            if u16::from(strength) * 100 >= u16::from(peaks[g]) * 60 {
+                active[start..start + 3].copy_from_slice(&gear_color(g as i32 + 1));
+            } else {
+                // Remove the weak fringe only where the other frames agree on the
+                // original background. Leave ambiguous moving lever pixels alone.
+                let other: Vec<&[u8]> = GEAR_KEYS.iter().enumerate().filter(|(j, _)| *j != g)
+                    .map(|(_, k)| &shaded[*k].rgba[start..start + 4]).collect();
+                if let Some(&base) = other.iter().find(|&&px| other.iter().filter(|&&p| p == px).count() >= 3) {
+                    active[start..start + 4].copy_from_slice(base);
+                } else {
+                    let col = gear_color(g as i32 + 1).map(|v| ((u16::from(v) * u16::from(source[key].rgba[start]) + 127) / 255) as u8);
+                    active[start..start + 3].copy_from_slice(&col);
+                }
+            }
+        }
+        let image = SpriteImage { id: next_id(), width: img.width, height: img.height, rgba: Arc::new(active) };
+        // No inactive backlighting; both headlight states share the same image.
+        day.insert(key, image.clone());
+        night.insert(key, image);
+    }
+    (day, night)
+}
+
 /// `loadCockpit`.
 fn cockpit(vfs: &PodSet, weather: i32) -> Option<CockpitArt> {
     let layout = parse_cockpit_layout(&read(vfs, "DATA\\POWERBIG.480")?)?;
@@ -144,7 +212,10 @@ fn cockpit(vfs: &PodSet, weather: i32) -> Option<CockpitArt> {
     let wheel = omc_rules::hud::cockpit::wheel_keys().into_iter().filter_map(|k| sprite(&format!("{base}{k}"), ww, wh, true).map(|i| (k, i))).collect();
     let [_, _, sw, sh] = layout.shifter_rect;
     let shifter_base = layout.shifter.to_uppercase();
-    let shifter = ["P", "R", "N", "1", "2", "3"].into_iter().filter_map(|k| sprite(&format!("{shifter_base}{k}"), sw, sh, true).map(|i| (k, i))).collect();
+    let keys = omc_rules::cockpit3d::GEAR_KEYS;
+    let original = keys.into_iter().filter_map(|k| sprite(&format!("{shifter_base}{k}"), sw, sh, true).map(|i| (k, i))).collect();
+    let source = keys.into_iter().filter_map(|k| sprite(&format!("{shifter_base}{k}"), sw, sh, false).map(|i| (k, i))).collect();
+    let (shifter, shifter_backlit) = recolor_shifter(&original, &source);
     let [_, _, lw, lh] = layout.shift_light_rect;
     let shift_light = sprite(&stem_of(&layout.shift_light), lw, lh, false);
     let mirror = layout.mirrors.first().and_then(|m| sprite(&stem_of(&m.bitmap), m.bitmap_rect[2], m.bitmap_rect[3], false));
@@ -152,5 +223,37 @@ fn cockpit(vfs: &PodSet, weather: i32) -> Option<CockpitArt> {
         .into_iter()
         .filter_map(|(k, stem, w, h)| sprite(stem, w, h, true).map(|i| (k, i)))
         .collect();
-    Some(CockpitArt { layout, panels, wheel, shifter, shift_light, mirror, finder })
+    Some(CockpitArt { layout, panels, wheel, shifter, shifter_backlit, shift_light, mirror, finder })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omc_rules::cockpit3d::GEAR_KEYS;
+    use omc_rules::hud::gauges::gear_color;
+
+    #[test]
+    fn shifter_frames_recolour_only_the_moving_legend() {
+        let frames: HashMap<_, _> = GEAR_KEYS.into_iter().enumerate().map(|(g, key)| {
+            let mut rgba = [10, 10, 10, 255].repeat(13);
+            rgba[4 * g..4 * g + 4].copy_from_slice(&[255, 0, 0, 255]);
+            // A constant red detail is not a selected gear.
+            rgba[24..28].copy_from_slice(&[255, 0, 0, 255]);
+            // A faint fringe at a separate pixel for each gear.
+            rgba[28 + 4*g..32 + 4*g].copy_from_slice(&[95, 0, 0, 255]);
+            (key, SpriteImage { id: next_id(), width: 13, height: 1, rgba: Arc::new(rgba) })
+        }).collect();
+        let (day, night) = recolor_shifter(&frames, &frames);
+        for (g, key) in GEAR_KEYS.into_iter().enumerate() {
+            assert_eq!(&day[key].rgba[4*g..4*g+3], &gear_color(g as i32 + 1));
+            assert_eq!(&night[key].rgba[4*g..4*g+3], &gear_color(g as i32 + 1));
+            assert_eq!(&day[key].rgba[24..28], &[255, 0, 0, 255]);
+            assert_eq!(&night[key].rgba[24..28], &[255, 0, 0, 255]);
+            let other = (g + 1) % 6;
+            assert_eq!(&day[key].rgba[4*other..4*other+3], &[10, 10, 10]);
+            assert_eq!(&night[key].rgba[4*other..4*other+3], &[10, 10, 10]);
+            assert_eq!(&day[key].rgba[28+4*g..32+4*g], &[10, 10, 10, 255]);
+            assert_eq!(day[key].rgba.as_ref(), night[key].rgba.as_ref());
+        }
+    }
 }

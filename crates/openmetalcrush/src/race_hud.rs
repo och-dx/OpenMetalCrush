@@ -166,6 +166,8 @@ pub struct HudState<'a> {
     pub speed_ft: f64,
     pub rpm: f64,
     pub gear: i32,
+    /// The watched truck's lamp switch, also driving the 2D shifter backlight.
+    pub instruments_on: bool,
     /// The watched truck's forward gears (`gears`: an Evo vehicle's own), for the gear strip.
     pub gears: i32,
     /// The player's transfer case for the indicator over the gear strip (race.js `driveHud`): Some only for a 4x4
@@ -335,6 +337,7 @@ impl RaceHud {
             speed_ft: 0.0,
             rpm: 0.0,
             gear: 0,
+            instruments_on: false,
             gears: 0,
             drive: None,
             steer: 0.0,
@@ -905,12 +908,61 @@ fn gauges_draw(c: &mut Canvas, art: &HudArt, s: &HudState, scale: f64) {
     let reading = if kph { gauges::kph_from_feet_per_second(s.speed_ft) } else { gauges::mph_from_feet_per_second(s.speed_ft) };
     c.needle(art.needle.as_deref(), l.speedo[0], l.speedo[1], gauges::speed_angle(reading, kph), l.needle_r);
     c.needle(art.needle.as_deref(), l.tacho[0], l.tacho[1], gauges::rpm_angle((s.rpm / 1000.0).max(0.0)), l.needle_r);
+    gear_indicator(c, art, s, k, l.gear);
+}
+
+/// OMC's gear strip alone uses the bundled smooth heading font at device resolution.
+/// Fit equally spaced cells to the largest actual label, not the legacy fixed 10-pixel pitch.
+fn gear_indicator(c: &mut Canvas, art: &HudArt, s: &HudState, scale: f64, [gx, gy, _]: [f64; 3]) {
+    use omc_ui::bitmap::ttf::{Family, Style, SystemFonts};
     let items = gauges::gear_strip(s.gear, s.gears);
-    let lit = gauges::gear_label(s.gear);
-    let [gx, gy, pitch] = l.gear;
+    let active = gauges::gear_label(s.gear);
+    let (w, h) = c_size(c);
+    let font = SystemFonts::shared();
+    let bitmap = art.hud.as_deref();
+    let mut k = scale.min(h / 330.0).max(0.1);
+    let measure = |k: f64, item: &str| -> f64 {
+        if let Some(font) = &font {
+            let style = Style::new(Family::Heading, (19.0 * k) as f32, true, false);
+            f64::from(font.width(&style, item))
+        } else if let Some(font) = bitmap {
+            Canvas::width(font, item, k)
+        } else { 12.0 * k }
+    };
+    let cell = |k: f64| -> f64 {
+        items.iter().map(|t| measure(k, t)).fold(0.0, f64::max).max(14.0 * k) + 10.0 * k
+    };
+    let max_width = w * 0.46;
+    k *= (max_width / (cell(k) * items.len() as f64)).min(1.0);
+    let pitch = cell(k);
+    let style = Style::new(Family::Heading, (19.0 * k) as f32, true, false);
+    let line_height = font.as_ref().map_or_else(|| bitmap.map_or(20.0 * k, |f| f.line_height as f64 * k), |f| f64::from(f.line_height(&style)));
+    let top = (gy - line_height / 2.0).clamp(0.0, (h - line_height - 5.0 * k).max(0.0));
+    let mut quads = Vec::new();
+    let opacity = (255.0 * c.alpha.clamp(0.0, 1.0)).round() as u8;
     for (i, item) in items.iter().enumerate() {
         let x = gx + (i as f64 - (items.len() - 1) as f64 / 2.0) * pitch;
-        label(c, item, x, gy, if *item == lit { [0xf4, 0xa5, 0xa5] } else { HUD_GREY });
+        let left = (x - measure(k, item) / 2.0).round();
+        let color = gauges::gear_color(i as i32 + 1);
+        let selected = *item == active;
+        let color = gauges::gear_brightness(color, if selected { 100 } else { 66 });
+        let shadow = k.max(1.0);
+        if let Some(font) = &font {
+            font.draw(&style, item, (left + shadow) as f32, (top + shadow) as f32, 1.0, [0.0, 0.0], [0, 0, 0, (u16::from(opacity) * 230 / 255) as u8], None, 0.0, &mut quads);
+            font.draw(&style, item, left as f32, top as f32, 1.0, [0.0, 0.0], [color[0], color[1], color[2], opacity], None, 0.0, &mut quads);
+        } else if let Some(font) = bitmap {
+            c.text(font, item, left + shadow, top + shadow, BLACK, k);
+            c.text(font, item, left, top, color, k);
+        }
+        if selected {
+            let half = (measure(k, item) / 2.0).max(4.0 * k);
+            let y = (top + line_height + k).min(h - 2.0 * k);
+            c.line([x - half, y + shadow], [x + half, y + shadow], 2.0 * k, BLACK, 0.8, true);
+            c.line([x - half, y], [x + half, y], 1.6 * k, color, 1.0, true);
+        }
+    }
+    for q in quads {
+        c.hud.shapes.push(omc_render::HudShape::Image { image: q.image, src: q.src, dst: q.dst, color: q.color });
     }
 }
 
@@ -945,7 +997,8 @@ fn dashboard(c: &mut Canvas, cp: &CockpitArt, art: &HudArt, s: &HudState) {
         c.image(img, place([r[0], r[1], img.width as f64, img.height as f64]));
     }
     let gear = ["", "P", "R", "N", "1", "2", "3"][s.gear.clamp(0, 6) as usize];
-    if let Some(img) = cp.shifter.get(gear) {
+    let shifter = if s.instruments_on { &cp.shifter_backlit } else { &cp.shifter };
+    if let Some(img) = shifter.get(gear) {
         let r = cp.layout.shifter_rect;
         c.image(img, place([r[0], r[1], img.width as f64, img.height as f64]));
     }

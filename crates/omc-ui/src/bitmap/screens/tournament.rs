@@ -51,6 +51,7 @@ struct Editor {
     events: Vec<TournamentEvent>,
     laps: String,
     available_at: Option<usize>,
+    pod_folder: String,
     event_at: Option<usize>,
 }
 
@@ -338,11 +339,11 @@ impl TournamentScreen {
             if let Some(t) = &picked {
                 let own = (!t.stock).then(|| self.picked - ctx.data.stock_tournaments.len());
                 let name = if t.stock { format!("{} 2", t.name) } else { t.name.clone() };
-                self.editor = Some(Editor { original: own, name, description: t.description.clone(), events: t.events.clone(), laps: "3".into(), available_at: None, event_at: None });
+                self.editor = Some(Editor { original: own, name, description: t.description.clone(), events: t.events.clone(), laps: "3".into(), available_at: None, pod_folder: String::new(), event_at: None });
             }
         }
         if button(ui, "tourney.new", &ctx.tr("New"), true) {
-            self.editor = Some(Editor { original: None, name: ctx.tr("Untitled Tournament"), description: String::new(), events: Vec::new(), laps: "3".into(), available_at: None, event_at: None });
+            self.editor = Some(Editor { original: None, name: ctx.tr("Untitled Tournament"), description: String::new(), events: Vec::new(), laps: "3".into(), available_at: None, pod_folder: String::new(), event_at: None });
         }
         if button(ui, "tourney.delete", &ctx.tr("Delete"), picked.as_ref().is_some_and(|t| !t.stock)) {
             self.confirm = Some("Are you sure you wish to delete the currently selected tournament? This operation cannot be undone.");
@@ -375,12 +376,18 @@ impl TournamentScreen {
         ui.text_field("tourney.ed.name", [p[0] + 100.0, p[1] + 30.0, 300.0, 22.0], &mut ed.name, 60);
         ui.text(FontKind::Body, p[0] + 10.0, p[1] + 62.0, &ctx.tr("Description"), colors::WHITE);
         ui.text_field("tourney.ed.desc", [p[0] + 100.0, p[1] + 58.0, p[2] - 110.0, 22.0], &mut ed.description, 200);
-        let tracks: Vec<CatalogTrack> = ctx.tracks_shown().into_iter().filter(|t| eligible(t)).cloned().collect();
+        let folders = omc_rules::catalog::pod_folders(ctx.tracks_shown().into_iter().filter(|t| eligible(t)).map(|t| t.pod.as_str()));
         let ar = [p[0] + 10.0, p[1] + 104.0, 240.0, 200.0];
         ui.text(FontKind::Small, ar[0], ar[1] - 14.0, &ctx.tr("Available tracks"), colors::GOLD);
-        ui.panel(ar);
+        if crate::bitmap::context::pod_folder_select(ui, ctx, "tourney.ed.podFolder", [ar[0], ar[1], ar[2], 20.0], &folders, &mut ed.pod_folder, true) {
+            ed.available_at = None;
+            ui.scroll_list_to("tourney.ed.available", 0);
+        }
+        let tracks: Vec<CatalogTrack> = ctx.tracks_shown().into_iter().filter(|t| eligible(t) && omc_rules::catalog::pod_folder(&t.pod) == ed.pod_folder).cloned().collect();
+        let available_rect = [ar[0], ar[1] + 24.0, ar[2], ar[3] - 24.0];
+        ui.panel(available_rect);
         let rows: Vec<Vec<String>> = tracks.iter().map(|t| vec![format!("{} ({})", t.name, ctx.tr(race_type_name(&t.race_type)))]).collect();
-        let ev = ui.list("tourney.ed.available", ar, &rows, &[], ed.available_at, true);
+        let ev = ui.list("tourney.ed.available", available_rect, &rows, &[], ed.available_at, true);
         if let Some(k) = ev.clicked {
             ed.available_at = Some(k);
         }

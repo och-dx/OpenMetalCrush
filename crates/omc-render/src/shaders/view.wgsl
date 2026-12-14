@@ -3,6 +3,10 @@
 
 #ifdef RT_SHADOWS
 enable wgpu_ray_query;
+#else
+#ifdef RT_VEHICLE_LIGHTS
+enable wgpu_ray_query;
+#endif
 #endif
 
 struct View {
@@ -72,6 +76,10 @@ struct View {
 // OMC only: what casts the sun's shadow by ray queries (rt_shadows.rs): the solid placed models, the ground with Natural
 // light, the trucks and what the simulation moved.
 @group(0) @binding(4) var rt_scene: acceleration_structure;
+#else
+#ifdef RT_VEHICLE_LIGHTS
+@group(0) @binding(4) var rt_scene: acceleration_structure;
+#endif
 #endif
 #ifdef RT_HIT
 // OMC only: what a ray reads of the surface it hits, for the bounced light and the reflections (rt_shadows.rs
@@ -83,6 +91,68 @@ struct View {
 @group(0) @binding(7) var<storage, read> rt_runs: array<vec4<u32>>;
 @group(0) @binding(16) var rt_atlas: texture_2d_array<f32>;
 @group(0) @binding(17) var rt_atlas_sampler: sampler;
+#else
+#ifdef RT_VEHICLE_LIGHTS
+// A vehicle-only RT configuration still needs the cut-out's alpha at a candidate hit.
+@group(0) @binding(5) var<storage, read> rt_vertices: array<u32>;
+@group(0) @binding(6) var<storage, read> rt_indices: array<u32>;
+@group(0) @binding(7) var<storage, read> rt_runs: array<vec4<u32>>;
+@group(0) @binding(16) var rt_atlas: texture_2d_array<f32>;
+@group(0) @binding(17) var rt_atlas_sampler: sampler;
+#endif
+#endif
+
+#ifdef RT_VEHICLE_LIGHTS
+// The original RT hit shading stays as it was in stable 2.0. Vehicle shadows have their own
+// alpha test, including the 8-bit texture layer, animated frame and interpolated vertex alpha.
+// A non-cut-out face in a merged alpha-tested draw must still cast a solid shadow.
+fn vehicle_cut_solid(hit: RayIntersection) -> bool {
+    let run = rt_runs[hit.instance_custom_data + hit.geometry_index];
+    let first = run.x + hit.primitive_index * 3u;
+    let w = vec3<f32>(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics.x, hit.barycentrics.y);
+    let v0 = (rt_indices[first] + run.y) * 12u;
+    let flags = rt_vertices[v0 + 6u];
+    if ((flags >> 18u) & 1u) == 0u {
+        return true;
+    }
+    var uv = vec2<f32>(0.0);
+    var alpha = 0.0;
+    for (var k = 0u; k < 3u; k++) {
+        let v = (rt_indices[first + k] + run.y) * 12u;
+        uv += w[k] * vec2<f32>(bitcast<f32>(rt_vertices[v + 3u]), bitcast<f32>(rt_vertices[v + 4u]));
+        alpha += w[k] * unpack4x8unorm(rt_vertices[v + 5u]).a;
+    }
+    if run.w == 0u {
+        let frames = max((flags >> 21u) & 31u, 1u);
+        let layer = run.z + (flags & 0xffu) + u32(view.light.y) % frames;
+        alpha *= textureSampleLevel(rt_atlas, rt_atlas_sampler, uv, layer, 0.0).a;
+    }
+    let cut_k = (flags >> 8u) & 15u;
+    return alpha >= select(0.5, f32(cut_k) / 16.0, cut_k != 0u);
+}
+
+// One deterministic visibility query per vehicle pool. Include opaque and alpha-tested geometry,
+// not just the sun's solid mask. Stop at the first confirmed blocker, before the pooled emitter.
+fn vehicle_light_visibility(world: vec3<f32>, n: vec3<f32>, at: vec3<f32>, aim: vec3<f32>) -> f32 {
+    let origin = world + n * 0.08;
+    let to = at + aim * 1.0 - origin;
+    let d = length(to);
+    if d <= 0.6 {
+        return 1.0;
+    }
+    var rq: ray_query;
+    // Terminate on first opaque or confirmed hit (0x4). Masks 1, 2 and 4 are vehicle blockers.
+    rayQueryInitialize(&rq, rt_scene, RayDesc(0x4u, 0x7u, 0.04, d - 0.45, origin, to / d));
+    loop {
+        if !rayQueryProceed(&rq) {
+            break;
+        }
+        if vehicle_cut_solid(rayQueryGetCandidateIntersection(&rq)) {
+            rayQueryConfirmIntersection(&rq);
+        }
+    }
+    return select(1.0, 0.0, rayQueryGetCommittedIntersection(&rq).kind != 0u);
+}
 #endif
 
 // three.js's linear Fog, by the view depth.
@@ -198,7 +268,7 @@ fn rt_texel(run: vec4<u32>, first: u32, bary: vec2<f32>) -> vec4<f32> {
             flags = rt_vertices[v + 6u];
         }
     }
-    let layer = run.z + select(flags & 0xffffu, 0u, run.w != 0u);
+    let layer = run.z + select(flags & 0xffu, 0u, run.w != 0u);
     return textureSampleLevel(rt_atlas, rt_atlas_sampler, uv, layer, 0.0);
 }
 
@@ -326,7 +396,7 @@ fn rt_surface(origin: vec3<f32>, dir: vec3<f32>, near: f32, reach: f32) -> RtSur
             flags = rt_vertices[v + 6u];
         }
     }
-    let layer = run.z + select(flags & 0xffffu, 0u, run.w != 0u);
+    let layer = run.z + select(flags & 0xffu, 0u, run.w != 0u);
     let tex = textureSampleLevel(rt_atlas, rt_atlas_sampler, uv, layer, 0.0).rgb;
     var wn = -dir;
     if dot(n, n) > 1e-8 {

@@ -172,7 +172,10 @@ fn vs_shaft(v: ShaftIn) -> ShaftOut {
 @fragment
 fn fs_shaft(in: ShaftOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // From outside, the faces toward the eye are where a line of sight enters; from inside, the far ones where it leaves.
-    if front == (in.shape.w > 0.5) {
+    // Truck shafts carry an extra flag in shape.w; track shafts retain their original profile.
+    let truck = in.shape.w >= 2.0;
+    let eye_inside = select(in.shape.w, in.shape.w - 2.0, truck) > 0.5;
+    if front == eye_inside {
         discard;
     }
     let eye = in.eye;
@@ -214,7 +217,9 @@ fn fs_shaft(in: ShaftOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let radius = near + widen * p.z;
         let across = max(1.0 - dot(p.xy, p.xy) / (radius * radius), 0.0);
         // Thinner as the beam spreads, and gone by its end.
-        lit += across * across * pow(near / radius, 1.25) * (1.0 - smoothstep(0.25, 0.95, p.z / len)) * step(0.0, p.z);
+        let radial = select(across * across, across * across * across * across * across, truck);
+        let fade = select(1.0 - smoothstep(0.25, 0.95, p.z / len), 1.0 - smoothstep(0.0, 1.0, p.z / len), truck);
+        lit += radial * pow(near / radius, 1.25) * fade * step(0.0, p.z);
     }
     lit *= (t1 - t0) / f32(SHAFT_STEPS);
     return vec4<f32>(srgb(in.tint * (rich_seen(in.world, in.clip.xy) * (1.0 - exp(-lit)))), 1.0);

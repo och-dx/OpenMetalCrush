@@ -472,23 +472,25 @@ pub fn mirror_screen_rect(corners: &[[f64; 3]; 4], eye: &Eye, fov_deg: f64, shif
 /// The look's limits, radians: 27306 and 6371 of 65536.
 pub const LOOK_YAW_MAX: f64 = 27306.0 / 65536.0 * std::f64::consts::TAU;
 pub const LOOK_PITCH_MAX: f64 = 6371.0 / 65536.0 * std::f64::consts::TAU;
-/// How fast a full stick looks round, radians a second (180 degrees).
-pub const LOOK_RATE: f64 = std::f64::consts::PI;
-/// The ease back's time constant, seconds, and the offset that snaps to 0 (64 of 65536).
-pub const LOOK_EASE_S: f64 = 0.045;
-pub const LOOK_SNAP: f64 = 64.0 / 65536.0 * std::f64::consts::TAU;
-
-/// `stepCockpitLook`: `look` (yaw right, pitch up, radians), `stick` (x right, y up, -1..1), `dt` seconds (capped at
-/// 0.25). A stick off centre moves the look, held to +-150 and +-35 degrees; a centred one lets it ease back.
+/// How fast the head moves to the requested angle (540 degrees a second).
+pub const LOOK_RECENTER_RATE: f64 = std::f64::consts::PI * 3.0;
+/// The stick specifies an absolute head angle, not a rotation speed. Full throw is +-150 degrees yaw and
+/// +-35 degrees pitch; releasing either axis brings that axis back to the centre. Use a bounded angular
+/// speed to smooth both movement and return, independently of the frame rate.
 pub fn step_cockpit_look(look: (f64, f64), stick: Option<(f64, f64)>, dt: f64) -> (f64, f64) {
     let t = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
     let (x, y) = stick.unwrap_or((0.0, 0.0));
-    if x != 0.0 || y != 0.0 {
-        return ((look.0 + x * LOOK_RATE * t).clamp(-LOOK_YAW_MAX, LOOK_YAW_MAX), (look.1 + y * LOOK_RATE * t).clamp(-LOOK_PITCH_MAX, LOOK_PITCH_MAX));
+    let axis = |v: f64| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
+    let target = (axis(x) * LOOK_YAW_MAX, axis(y) * LOOK_PITCH_MAX);
+    let delta = (target.0 - look.0, target.1 - look.1);
+    let remaining = delta.0.abs().max(delta.1.abs());
+    let step = LOOK_RECENTER_RATE * t;
+    if remaining <= step {
+        target
+    } else {
+        let k = step / remaining;
+        (look.0 + delta.0 * k, look.1 + delta.1 * k)
     }
-    let k = (-t / LOOK_EASE_S).exp();
-    let ease = |v: f64| if (v * k).abs() < LOOK_SNAP { 0.0 } else { v * k };
-    (ease(look.0), ease(look.1))
 }
 
 #[cfg(test)]
@@ -651,19 +653,40 @@ mod tests {
     #[test]
     fn smooth_cockpit_look() {
         let l = step_cockpit_look((0.0, 0.0), Some((1.0, 0.0)), 0.1);
-        close(l.0, std::f64::consts::PI * 0.1);
-        let l = step_cockpit_look((0.0, 0.0), Some((0.5, 1.0)), 1.0);
-        close(l.0, std::f64::consts::PI * 0.5 * 0.25);
-        close(l.1, LOOK_PITCH_MAX);
+        close(l.0, LOOK_RECENTER_RATE * 0.1);
+        let target = (LOOK_YAW_MAX * 0.5, LOOK_PITCH_MAX);
+        let l = step_cockpit_look((0.0, 0.0), Some((0.5, 1.0)), 0.25);
+        assert_eq!(l, target);
+        assert_eq!(step_cockpit_look(l, Some((0.5, 1.0)), 0.25), target, "holding the stick does not accumulate rotation");
         let l = step_cockpit_look((2.6, 0.6), Some((1.0, 1.0)), 0.25);
         close(l.0, LOOK_YAW_MAX);
         close(l.1, LOOK_PITCH_MAX);
         assert!((LOOK_YAW_MAX.to_degrees() - 150.0).abs() < 0.01);
         assert!((LOOK_PITCH_MAX.to_degrees() - 35.0).abs() < 0.01);
-        let l = step_cockpit_look((1.0, -0.5), None, 0.045);
-        close(l.0, (-1f64).exp());
-        close(l.1, -0.5 * (-1f64).exp());
-        assert_eq!(step_cockpit_look((0.006, 0.0), None, 0.01), (0.0, 0.0), "under 64 units snaps to 0");
+        assert_eq!(step_cockpit_look((1.0, -0.5), Some((1.0, 1.0)), 0.0), (1.0, -0.5));
+        let l = step_cockpit_look(target, Some((0.5, 0.0)), 0.25);
+        assert_eq!(l, (target.0, 0.0), "one axis can return while the other is held");
+    }
+
+    #[test]
+    fn releasing_the_cockpit_stick_recentres_the_view() {
+        let original = (1.0, -0.5);
+        let partial = step_cockpit_look(original, Some((0.0, 0.0)), 0.045);
+        assert!(partial.0 > 0.0 && partial.0 < original.0);
+        assert!(partial.1 < 0.0 && partial.1 > original.1);
+        close(partial.1, -partial.0 * 0.5);
+        assert_eq!(step_cockpit_look(original, None, 0.045), partial);
+        assert_eq!(step_cockpit_look(original, Some((0.0, 0.0)), 0.25), (0.0, 0.0));
+        assert_eq!(step_cockpit_look(original, None, 0.0), original);
+        assert_eq!(step_cockpit_look((0.0, 0.0), None, 0.016), (0.0, 0.0));
+        // The same angular return at different frame rates, with no overshoot.
+        for hz in [30.0, 60.0, 144.0] {
+            let mut look = (-LOOK_YAW_MAX, LOOK_PITCH_MAX);
+            for _ in 0..(hz * 0.5) as usize {
+                look = step_cockpit_look(look, Some((0.0, 0.0)), 1.0 / hz);
+            }
+            assert_eq!(look, (0.0, 0.0));
+        }
     }
 
     #[test]

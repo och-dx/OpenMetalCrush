@@ -24,6 +24,7 @@
 //! box is where it stood.
 
 use glam::{Mat4, Vec3, Vec4};
+use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -60,13 +61,14 @@ struct Item {
 #[derive(Debug, Clone, Copy)]
 pub struct Frustum {
     planes: [Vec4; 6],
+    abs_normals: [Vec3; 6],
 }
 
 impl Frustum {
     pub fn new(view_proj: &Mat4) -> Frustum {
         let r = |i: usize| view_proj.row(i);
         let planes = [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(2), r(3) - r(2)].map(|p| p / p.truncate().length().max(1e-12));
-        Frustum { planes }
+        Frustum { abs_normals: planes.map(|p| p.truncate().abs()), planes }
     }
 
     /// `intersectsSphere`.
@@ -77,9 +79,8 @@ impl Frustum {
     /// Whether a box (its middle and half its size) is not wholly outside any one plane (`intersectsBox`): the corner
     /// furthest along each plane's normal is tested.
     pub fn meets_box(&self, centre: Vec3, half: Vec3) -> bool {
-        self.planes.iter().all(|p| {
-            let n = p.truncate();
-            n.dot(centre) + n.abs().dot(half) + p.w >= 0.0
+        self.planes.iter().zip(&self.abs_normals).all(|(p, abs_n)| {
+            p.truncate().dot(centre) + abs_n.dot(half) + p.w >= 0.0
         })
     }
 }
@@ -89,11 +90,12 @@ impl Frustum {
 pub struct Watch {
     items: Vec<Item>,
     frame: u64,
+    visibility: Vec<(bool, Option<Bounds>)>,
 }
 
 impl Watch {
     pub fn new(count: usize) -> Watch {
-        Watch { items: vec![Item::default(); count], frame: 0 }
+        Watch { items: vec![Item::default(); count], frame: 0, visibility: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -127,35 +129,43 @@ impl Watch {
     /// Before the race camera's picture (`prepare`): which items are in view (their box in the world as `bounds(i)`, None
     /// while not drawn at all), which of those are left out, and which are asked (pushed onto `ask` with their boxes,
     /// grown by the margin, up to `max_ask`). Returns how many are left out.
-    pub fn prepare(&mut self, frustum: &Frustum, eye: Vec3, bounds: &dyn Fn(usize) -> Option<Bounds>, ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
+    pub fn prepare(&mut self, frustum: &Frustum, eye: Vec3, bounds: &(dyn Fn(usize) -> Option<Bounds> + Sync), ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
         self.prepare_culled(frustum, eye, bounds, &|_| false, ask, max_ask)
     }
 
     /// `prepare`, and the items `cull(i)` allows are left out while their box is wholly outside the view (counted in the
     /// return). Such an item is out of view for the watching too: when it comes back it is drawn until its box has been
     /// hidden anew, so nothing learnt while it was outside leaves it out at the edge of the picture.
-    pub fn prepare_culled(&mut self, frustum: &Frustum, eye: Vec3, bounds: &dyn Fn(usize) -> Option<Bounds>, cull: &dyn Fn(usize) -> bool, ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
+    pub fn prepare_culled(&mut self, frustum: &Frustum, eye: Vec3, bounds: &(dyn Fn(usize) -> Option<Bounds> + Sync), cull: &(dyn Fn(usize) -> bool + Sync), ask: &mut Vec<(u32, Bounds)>, max_ask: usize) -> usize {
         self.frame += 1;
         let frame = self.frame;
         let mut left_out = 0;
+        // Geometry is independent per item. Keep query selection and history updates in index order.
+        let classify = |i: usize| {
+            let Some((c, h)) = bounds(i) else { return (false, None) };
+            let (c, h) = (Vec3::from(c), Vec3::from(h) + Vec3::splat(MARGIN_FT));
+            let inside = ((eye - c).abs() - (h + Vec3::splat(2.0))).max_element() < 0.0;
+            if !inside && cull(i) && !frustum.meets_box(c, h) {
+                return (true, None);
+            }
+            let visible = !inside && frustum.meets_sphere(c, h.length());
+            (false, visible.then(|| (c.to_array(), h.to_array())))
+        };
+        let parallel = self.items.len() >= 4096 && rayon::current_num_threads() > 1;
+        if parallel {
+            (0..self.items.len()).into_par_iter().with_min_len(512).map(&classify).collect_into_vec(&mut self.visibility);
+        }
         for (i, t) in self.items.iter_mut().enumerate() {
-            t.outside = false;
-            let in_view = bounds(i).is_some_and(|(c, h)| {
-                let (c, h) = (Vec3::from(c), Vec3::from(h) + Vec3::splat(MARGIN_FT));
-                // The eye in the box: it is about the eye, and no answer could say it is hidden.
-                let inside = ((eye - c).abs() - (h + Vec3::splat(2.0))).max_element() < 0.0;
-                if !inside && cull(i) && !frustum.meets_box(c, h) {
-                    t.outside = true;
-                    return false;
-                }
-                let in_view = !inside && frustum.meets_sphere(c, h.length());
-                if in_view && !t.pending && ask.len() < max_ask {
-                    ask.push((i as u32, (c.to_array(), h.to_array())));
+            let (outside, visible) = if parallel { self.visibility[i] } else { classify(i) };
+            t.outside = outside;
+            let in_view = visible.is_some();
+            if let Some(b) = visible {
+                if !t.pending && ask.len() < max_ask {
+                    ask.push((i as u32, b));
                     t.pending = true;
                     t.asked = frame;
                 }
-                in_view
-            });
+            }
             if !in_view {
                 // Out of view, or not drawn at all: when it comes back it is drawn until its box has been hidden anew.
                 t.hidden = false;
@@ -246,6 +256,7 @@ pub struct Occlusion {
     ring: Vec<Slot>,
     next: usize,
     asking: Vec<(u32, Bounds)>,
+    box_upload: Vec<[f32; 8]>,
     /// The placed models' indirect draws: per copy, per static draw, `DrawIndexedIndirectArgs`; `draws_of[j]` the static
     /// draws of watched model `j`, `counts[s]` each one's instances.
     pub args: wgpu::Buffer,
@@ -363,6 +374,7 @@ impl Occlusion {
             ring,
             next: 0,
             asking: Vec::new(),
+            box_upload: Vec::new(),
             args,
             draws_of: (0..models).map(|j| watched.iter().enumerate().filter(|(_, w)| **w == Some(j)).map(|(s, _)| s).collect()).collect(),
             counts: statics.iter().map(|s| s.instance_count).collect(),
@@ -410,7 +422,7 @@ impl Occlusion {
     /// back), those asked this frame (written for the GPU). `copies` are the frame's world copies (scene offsets, w 1
     /// when drawn), `drawn(copy)` whether a copy's solid bundle is the culled one, `chunk_drawn(c, k)` whether a chunk is
     /// drawn at all. Returns the frame's questions, or None.
-    pub fn prepare(&mut self, q: &wgpu::Queue, view_proj: &Mat4, eye: Vec3, copies: &[[f32; 4]; 9], drawn: &dyn Fn(usize) -> bool, chunk_drawn: &dyn Fn(usize, usize) -> bool) -> Option<Asking> {
+    pub fn prepare(&mut self, q: &wgpu::Queue, view_proj: &Mat4, eye: Vec3, copies: &[[f32; 4]; 9], drawn: &(dyn Fn(usize) -> bool + Sync), chunk_drawn: &(dyn Fn(usize, usize) -> bool + Sync)) -> Option<Asking> {
         self.asking.clear();
         let slot = (!self.ring[self.next].busy).then_some(self.next);
         if !self.active && self.was_active {
@@ -473,8 +485,9 @@ impl Occlusion {
         }
         let out = match (slot, asking.is_empty()) {
             (Some(k), false) => {
-                let data: Vec<[f32; 8]> = asking.iter().map(|(_, (c, h))| [c[0], c[1], c[2], 0.0, h[0], h[1], h[2], 0.0]).collect();
-                q.write_buffer(&self.box_buf, 0, bytemuck::cast_slice(&data));
+                self.box_upload.clear();
+                self.box_upload.extend(asking.iter().map(|(_, (c, h))| [c[0], c[1], c[2], 0.0, h[0], h[1], h[2], 0.0]));
+                q.write_buffer(&self.box_buf, 0, bytemuck::cast_slice(&self.box_upload));
                 let r = &mut self.ring[k];
                 r.items.clear();
                 r.items.extend(asking.iter().map(|(i, _)| *i));
@@ -579,6 +592,22 @@ mod tests {
         let (f, aspect, near, far) = (1.0 / 0.6f32.tan(), 1.5, 1.0, 10_000.0);
         let vp = Mat4::from_cols(Vec4::new(f / aspect, 0.0, 0.0, 0.0), Vec4::new(0.0, f, 0.0, 0.0), Vec4::new(0.0, 0.0, far / (near - far), -1.0), Vec4::new(0.0, 0.0, near * far / (near - far), 0.0));
         (Frustum::new(&vp), eye)
+    }
+
+    #[test]
+    fn parallel_visibility_keeps_serial_query_order() {
+        let (f, eye) = looking_down_z();
+        let bounds = |i: usize| Some(([((i % 17) as f32 - 8.0) * 20.0, 0.0, if i % 3 == 0 { -100.0 } else { 100.0 }], [1.0; 3]));
+        let run = |threads| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let mut w = Watch::new(8192);
+                let mut ask = Vec::new();
+                let count = w.prepare_culled(&f, eye, &bounds, &|i| i % 5 != 0, &mut ask, 128);
+                let states: Vec<_> = (0..w.len()).map(|i| w.left_out(i)).collect();
+                (count, ask, states)
+            })
+        };
+        assert_eq!(run(1), run(4));
     }
 
     #[test]

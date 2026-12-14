@@ -10,10 +10,11 @@
 //! (`PreviewControl`, worked by the app's `menu_preview`).
 
 use super::Screen;
-use crate::bitmap::context::{MenuContext, PreviewControl, PreviewRequest};
+use crate::bitmap::context::{pod_folder_select, MenuContext, PreviewControl, PreviewRequest};
+use omc_rules::catalog::{pod_folder, pod_folders};
 use crate::bitmap::menus::Nav;
 use crate::bitmap::stage::{frame, BarAction, FrameSpec};
-use crate::bitmap::ui::{colors, FontKind, Ui};
+use crate::bitmap::ui::{colors, Align, FontKind, Ui, SOFT_SHADOW};
 use omc_rules::profile::MAX_NAME_LENGTH;
 
 pub const DIFFICULTIES: [&str; 3] = ["Rookie", "Intermediate", "Professional"];
@@ -21,6 +22,7 @@ pub const DIFFICULTIES: [&str; 3] = ["Rookie", "Intermediate", "Professional"];
 pub struct Drivers {
     name: String,
     message: String,
+    pod_folder: String,
 }
 
 impl Drivers {
@@ -32,7 +34,7 @@ impl Drivers {
                 ctx.data.dirty.profiles = true;
             }
         }
-        Drivers { name: ctx.data.profiles.current_driver().name.clone(), message: String::new() }
+        Drivers { name: ctx.data.profiles.current_driver().name.clone(), message: String::new(), pod_folder: ctx.data.extra_str("customTruckPodFolder").unwrap_or_default() }
     }
 
     fn commit(&mut self, ctx: &mut MenuContext) {
@@ -73,15 +75,37 @@ impl Screen for Drivers {
         if !self.message.is_empty() {
             ui.paragraph(FontKind::Body, [35.0, 280.0, 184.0, 52.0], &ctx.tr(&self.message), colors::ERROR);
         }
-        let trucks: Vec<(String, String)> = ctx.trucks_shown().iter().map(|t| (t.file.clone(), t.name.clone())).collect();
-        let labels: Vec<String> = trucks.iter().map(|t| t.1.clone()).collect();
-        let current = ctx.data.profiles.current_driver().last_truck.clone();
-        let mut at = trucks.iter().position(|t| Some(&t.0) == current.as_ref()).unwrap_or(0);
-        if ui.select("drivers.truck", [354.0, 156.0, 242.0, 26.0], &labels, &mut at, !trucks.is_empty()) {
-            ctx.data.profiles.current_driver_mut().last_truck = Some(trucks[at].0.clone());
-            ctx.data.dirty.profiles = true;
+        let folders = pod_folders(ctx.trucks_shown().iter().map(|t| t.pod.as_str()));
+        ui.text_in_shadowed(FontKind::Small, [354.0, 83.0, 242.0, 18.0], &ctx.tr("POD Folder"), colors::WHITE, Align::Left, SOFT_SHADOW);
+        let folder_changed = pod_folder_select(ui, ctx, "drivers.podFolder", [354.0, 102.0, 242.0, 26.0], &folders, &mut self.pod_folder, true);
+        if folder_changed {
+            ctx.data.set_extra("customTruckPodFolder", serde_json::Value::String(self.pod_folder.clone()));
         }
-        if let Some((file, _)) = trucks.get(at) {
+        let trucks: Vec<(String, String)> = ctx.trucks_shown().iter().filter(|t| pod_folder(&t.pod) == self.pod_folder).map(|t| (t.file.clone(), t.name.clone())).collect();
+        if folder_changed {
+            if let Some((file, _)) = trucks.first() {
+                ctx.data.profiles.current_driver_mut().last_truck = Some(file.clone());
+                ctx.data.dirty.profiles = true;
+            }
+        }
+        let current = ctx.player_truck();
+        let mut labels: Vec<String> = trucks.iter().map(|t| t.1.clone()).collect();
+        let selected = trucks.iter().position(|t| Some(&t.0) == current.as_ref());
+        // A stored truck outside the current filter remains selected until the player chooses another.
+        let offset = if selected.is_none() { 1 } else { 0 };
+        if offset != 0 { labels.insert(0, ctx.tr("Select Truck")); }
+        let mut at = selected.unwrap_or(0);
+        if ui.select("drivers.truck", [354.0, 156.0, 242.0, 26.0], &labels, &mut at, !trucks.is_empty()) {
+            if let Some((file, _)) = at.checked_sub(offset).and_then(|i| trucks.get(i)) {
+                ctx.data.profiles.current_driver_mut().last_truck = Some(file.clone());
+                ctx.data.dirty.profiles = true;
+            }
+        }
+        if let Some(file) = ctx.player_truck().as_ref() {
+            if let Some(truck) = ctx.catalog.truck(file) {
+                let pod = format!("POD: {}", truck.pod.replace('/', "\\"));
+                ui.text_in_shadowed(FontKind::Px(10), [230.0, 182.0, 366.0, 16.0], &pod, colors::WHITE, Align::Right, SOFT_SHADOW);
+            }
             let rect = [354.0, 199.0, 242.0, 184.0];
             let drag = ui.drag_area("drivers.preview", rect);
             let control = PreviewControl { drag: drag.map_or(0.0, |d| d[0]), held: drag.is_some(), zoom: ui.wheel_over(rect) };

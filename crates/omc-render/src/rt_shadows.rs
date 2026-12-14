@@ -50,6 +50,8 @@ pub struct Run {
 /// The instance masks: what is solid (every ray, the shadows' too) and the cut-outs (all but the shadows').
 pub const MASK_SOLID: u8 = 1;
 pub const MASK_CUT: u8 = 2;
+/// Extra cut-out geometry for vehicle lights only. The original sunlight and hit queries ignore it.
+pub const MASK_VEHICLE_CUT: u8 = 4;
 
 /// A mesh for the acceleration structures, by its runs; the track's runs index the one vertex buffer.
 pub type MeshRuns = Vec<Run>;
@@ -66,6 +68,10 @@ pub struct RtInput {
     pub ground: Option<(Option<u32>, u32)>,
     /// Each truck model's parts: body, four wheels, two axles.
     pub trucks: Vec<[Option<u32>; 7]>,
+    /// Extra alpha-tested truck parts for vehicle visibility.
+    pub vehicle_trucks: Vec<[Option<u32>; 7]>,
+    /// Meshes visible only to vehicle-light rays.
+    pub vehicle_only: Vec<u32>,
     /// How many trucks' parts a frame can place.
     pub truck_capacity: usize,
 }
@@ -85,6 +91,7 @@ pub struct RtScene {
     masks: Vec<u8>,
     ground: Option<(Option<u32>, u32)>,
     trucks: Vec<[Option<u32>; 7]>,
+    vehicle_trucks: Vec<[Option<u32>; 7]>,
     /// The bottom levels are built (the first frame's encoder).
     built: bool,
     /// Instances placed last frame, to clear those no longer placed.
@@ -152,7 +159,8 @@ impl RtScene {
                 )
             })
             .collect();
-        let max_instances = (input.statics.len() + 9 + input.truck_capacity * 7).max(1) as u32;
+        let parts_per_truck = if input.vehicle_trucks.is_empty() { 7 } else { 14 };
+        let max_instances = (input.statics.len() + 9 + input.truck_capacity * parts_per_truck).max(1) as u32;
         bytes += max_instances as u64 * 64 * 2;
         let tlas = d.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("rt scene"),
@@ -161,8 +169,12 @@ impl RtScene {
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         let firsts = firsts(&input.meshes);
-        let masks = input.meshes.iter().map(|runs| if runs.iter().any(|r| r.cut) { MASK_CUT } else { MASK_SOLID }).collect();
-        RtScene { blases, sizes, meshes: input.meshes, tlas, statics: input.statics, masks, ground: input.ground, trucks: input.trucks, built: false, placed: 0, firsts, hit: None, bytes }
+        let masks = input.meshes.iter().enumerate().map(|(i, runs)| {
+            if input.vehicle_only.contains(&(i as u32)) { MASK_VEHICLE_CUT }
+            else if runs.iter().any(|r| r.cut) { MASK_CUT }
+            else { MASK_SOLID }
+        }).collect();
+        RtScene { blases, sizes, meshes: input.meshes, tlas, statics: input.statics, masks, ground: input.ground, trucks: input.trucks, vehicle_trucks: input.vehicle_trucks, built: false, placed: 0, firsts, hit: None, bytes }
     }
 
     /// This frame's top level, into `encoder` before the passes that read it; the bottom levels with it the first time.
@@ -196,6 +208,9 @@ impl RtScene {
         }
         for &(model, part, m) in trucks {
             if let Some(mesh) = self.trucks.get(model).and_then(|p| p[part]) {
+                place(&mut self.tlas, mesh, m);
+            }
+            if let Some(mesh) = self.vehicle_trucks.get(model).and_then(|p| p[part]) {
                 place(&mut self.tlas, mesh, m);
             }
         }
@@ -492,24 +507,25 @@ mod tests {
         let run = run_of(&indices, 6, 6, 4).unwrap();
         let cut = Run { cut: true, ..run };
         let input = RtInput {
-            meshes: vec![vec![run], vec![cut]],
-            statics: vec![(0, 0, Mat4::from_translation(Vec3::new(100.0, 0.0, 0.0)), false), (1, 0, Mat4::from_translation(Vec3::new(200.0, 0.0, 0.0)), false)],
+            meshes: vec![vec![run], vec![cut], vec![cut]],
+            statics: vec![(0, 0, Mat4::from_translation(Vec3::new(100.0, 0.0, 0.0)), false), (1, 0, Mat4::from_translation(Vec3::new(200.0, 0.0, 0.0)), false), (2, 0, Mat4::from_translation(Vec3::new(300.0, 0.0, 0.0)), false)],
+            vehicle_only: vec![2],
             ..Default::default()
         };
         let mut scene = RtScene::new(&d, input);
         let src = r#"
 enable wgpu_ray_query;
 @group(0) @binding(0) var scene: acceleration_structure;
-@group(0) @binding(1) var<storage, read_write> out: array<u32, 6>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32, 10>;
 fn shadowed(at: vec3<f32>) -> u32 {
     var rq: ray_query;
     rayQueryInitialize(&rq, scene, RayDesc(0x5u, 0x1u, 0.05, 10240.0, at, normalize(vec3<f32>(0.2, 1.0, 0.1))));
     rayQueryProceed(&rq);
     return rayQueryGetCommittedIntersection(&rq).kind;
 }
-fn seen(at: vec3<f32>, confirm: bool) -> u32 {
+fn seen(at: vec3<f32>, confirm: bool, mask: u32) -> u32 {
     var rq: ray_query;
-    rayQueryInitialize(&rq, scene, RayDesc(0x0u, 0x3u, 0.05, 10240.0, at, normalize(vec3<f32>(0.2, 1.0, 0.1))));
+    rayQueryInitialize(&rq, scene, RayDesc(0x0u, mask, 0.05, 10240.0, at, normalize(vec3<f32>(0.2, 1.0, 0.1))));
     loop {
         if !rayQueryProceed(&rq) {
             break;
@@ -525,15 +541,19 @@ fn main() {
     out[0] = shadowed(vec3<f32>(100.0, 0.0, 0.0));
     out[1] = shadowed(vec3<f32>(0.0, 0.0, 0.0));
     out[2] = shadowed(vec3<f32>(100.0, 20.0, 0.0));
-    out[3] = seen(vec3<f32>(200.0, 0.0, 0.0), true);
-    out[4] = seen(vec3<f32>(200.0, 0.0, 0.0), false);
+    out[3] = seen(vec3<f32>(200.0, 0.0, 0.0), true, 0x3u);
+    out[4] = seen(vec3<f32>(200.0, 0.0, 0.0), false, 0x3u);
     out[5] = shadowed(vec3<f32>(200.0, 0.0, 0.0));
+    out[6] = seen(vec3<f32>(300.0, 0.0, 0.0), true, 0x7u);
+    out[7] = seen(vec3<f32>(300.0, 0.0, 0.0), false, 0x7u);
+    out[8] = seen(vec3<f32>(300.0, 0.0, 0.0), true, 0x3u);
+    out[9] = shadowed(vec3<f32>(300.0, 0.0, 0.0));
 }
 "#;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
         let pipe = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: None, layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
-        let out = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 24, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-        let read = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 24, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let out = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 40, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let read = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 40, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let mut enc = d.create_command_encoder(&Default::default());
         scene.build(&mut enc, (&vb, &ib, &VertexLayout { stride }), [0.0, 0.0], &[[0.0; 4]; 9], false, &|_| None, &[], Vec3::ZERO);
         let group = d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -547,13 +567,13 @@ fn main() {
             pass.set_bind_group(0, &group, &[]);
             pass.dispatch_workgroups(1, 1, 1);
         }
-        enc.copy_buffer_to_buffer(&out, 0, &read, 0, 24);
+        enc.copy_buffer_to_buffer(&out, 0, &read, 0, 40);
         q.submit(Some(enc.finish()));
         read.slice(..).map_async(wgpu::MapMode::Read, |_| ());
         d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let bytes = read.slice(..).get_mapped_range().unwrap().to_vec();
         let got: Vec<u32> = bytemuck::cast_slice(&bytes).to_vec();
-        assert_eq!(got, [1, 0, 0, 1, 0, 0], "under the quad, beside it, above it; under the cut-out confirmed, not confirmed, by a shadow's ray");
+        assert_eq!(got, [1, 0, 0, 1, 0, 0, 1, 0, 0, 0], "solid, cut-out, and vehicle-only blocker with isolated masks");
     }
 
     /// The run table lists each mesh's runs in turn, with its array's first layer; the meshes' firsts point into it.

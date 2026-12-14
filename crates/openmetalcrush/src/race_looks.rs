@@ -208,10 +208,13 @@ pub fn frame_looks(cx: &LooksCx, mirror_tick: &mut u32) -> LooksFrame {
         ];
         let lit = c3::gear_index(gear);
         out.cockpit = Some(CockpitDraw {
+            instruments_on: cx.lamp_switches.get(cx.target).copied().unwrap_or(0) != 0,
             cockpit: k,
             truck: cx.target,
             turns,
-            gear_lamp: layout.gear_lamps[lit].as_ref().and_then(|l| l.model.as_ref()).map(|_| lit),
+            // The printed selector needs the selected row even if a separate lamp model is absent.
+            // Custom layouts without a lamp have an empty draw for that row.
+            gear_lamp: Some(lit),
             shift_light: c3::shift_light_lit(layout.shift_light.as_ref(), rpm) && layout.shift_light.as_ref().is_some_and(|l| l.model.is_some()),
         });
         // Its rear-view mirror, once View Forward has switched it on (`drawMirror`): where the mirror's corners fall on
@@ -281,6 +284,7 @@ pub fn ground_pools(trucks: &[tl::PoolTruck], rich: bool, weather: i32, camera: 
     slots
         .iter()
         .map(|s| omc_render::renderer::PoolLight {
+            vehicle: true,
             position: f32s(s.position),
             target: f32s(s.target),
             angle: s.angle as f32,
@@ -291,6 +295,37 @@ pub fn ground_pools(trucks: &[tl::PoolTruck], rich: bool, weather: i32, camera: 
             colour: f32s(tl::POOL_COLOUR),
         })
         .collect()
+}
+
+/// Custom Patch: dim only the projected rear lights, not their visible lenses.
+const REAR_SURFACE_LIGHT_SCALE: f64 = 0.70;
+
+/// Custom patch: rear surface lights are independent of camera-facing lens sprites.
+/// Use the actual TRK lamp positions and aim down slightly to illuminate the road.
+pub fn rear_pools(pose: &TruckPose, list: &[tl::Lamp], state: &LampState, knocks: &[Knock], daylight: f64, clock_ms: f64) -> Vec<omc_render::renderer::PoolLight> {
+    let m = &pose.matrix;
+    let turn = |v: [f64; 3]| -> [f64; 3] { std::array::from_fn(|r| m[r * 3] * v[0] + m[r * 3 + 1] * v[1] + m[r * 3 + 2] * v[2]) };
+    let mut out = Vec::new();
+    for (i, lamp) in list.iter().enumerate() {
+        if !matches!(lamp.kind, 1 | 5) || !tl::blink_on(lamp, clock_ms) { continue; }
+        let level = tl::lamp_level(lamp, &LampState { cockpit: false, ..*state });
+        if level <= 0.0 { continue; }
+        let knock = knocks.get(i).copied().unwrap_or_default();
+        let at = turn(std::array::from_fn(|j| lamp.pos[j] + knock.pos[j]));
+        let dir = turn(tl::lamp_direction(std::f64::consts::PI + knock.heading, -0.55 + knock.pitch));
+        let position: [f64; 3] = std::array::from_fn(|j| pose.pos[j] + at[j]);
+        let target: [f64; 3] = std::array::from_fn(|j| position[j] + dir[j] * 10.0);
+        let (distance, intensity) = if lamp.kind == 5 { (45.0, 1.5) } else { (22.0, 1.2) };
+        out.push(omc_render::renderer::PoolLight {
+            vehicle: true,
+            position: f32s([position[0], position[1], -position[2]]),
+            target: f32s([target[0], target[1], -target[2]]),
+            angle: 1.35, penumbra: 1.0, distance, decay: 0.0,
+            intensity: (intensity * level * REAR_SURFACE_LIGHT_SCALE * tl::headlight_reach(daylight)) as f32,
+            colour: f32s(tl::lamp_tone(lamp).unwrap_or([1.0; 3])),
+        });
+    }
+    out
 }
 
 /// A drawn truck as the pools take it (race.js: `heading: p.euler[2]`, `lit: lamps[i] === 2`, its own lamps' pool and its
@@ -306,6 +341,27 @@ mod tests {
 
     fn pose(z: f64) -> TruckPose {
         TruckPose { pos: [0.0, 0.0, z], matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], axles: [(0.0, 0.0); 2], steer: 0.0, rear_steer: 0.0, tire_angles: [0.0; 4] }
+    }
+
+    #[test]
+    fn rear_lights_follow_switch_brake_and_reverse_even_in_cockpit() {
+        let tail = tl::Lamp { kind: 1, pos: [2.0, 3.0, -8.0], ..Default::default() };
+        let reverse = tl::Lamp { kind: 5, ..tail };
+        let lamps = [tail, reverse];
+        let state = LampState { lamps: 2, cockpit: true, ..Default::default() };
+        let p = pose(0.0);
+        let running = rear_pools(&p, &lamps, &state, &[], 0.0, 0.0);
+        let braking = rear_pools(&p, &lamps, &LampState { braking: true, reverse: true, ..state }, &[], 0.0, 0.0);
+        assert_eq!(running.len(), 1);
+        assert_eq!(braking.len(), 2);
+        assert!(braking[0].intensity > running[0].intensity * 3.0);
+        let day_factor = tl::headlight_reach(0.0);
+        assert!((f64::from(running[0].intensity) - 1.2 * tl::TAIL_RUNNING * day_factor * 0.7).abs() < 1e-6);
+        assert!((f64::from(braking[0].intensity) - 1.2 * day_factor * 0.7).abs() < 1e-6);
+        assert!((f64::from(braking[1].intensity) - 1.5 * day_factor * 0.7).abs() < 1e-6);
+        assert!(braking[1].target[2] > braking[1].position[2]);
+        assert!(braking[1].target[1] < braking[1].position[1]);
+        assert!(rear_pools(&p, &lamps, &LampState::default(), &[], 0.0, 0.0).is_empty());
     }
 
     #[test]

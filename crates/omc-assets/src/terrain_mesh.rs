@@ -216,47 +216,45 @@ pub fn build_tile_stack(images: &[Option<&TileImage>], side: usize, smooth: bool
     let slots = images.len().max(1);
     let layer = side * side * 4;
     let mut data = vec![0u8; layer * slots];
-    data.par_chunks_mut(layer).enumerate().for_each(|(s, out)| {
+    // Split by rows so even a stack with few large layers can use the worker pool.
+    data.par_chunks_mut(side * 4).with_min_len(8).enumerate().for_each(|(row, out)| {
+        let (s, y) = (row / side, row % side);
         let Some(image) = images.get(s).copied().flatten() else {
-            for y in 0..side {
-                for x in 0..side {
-                    let d = (y * side + x) * 4;
-                    let v = if ((x >> 3) ^ (y >> 3)) & 1 != 0 { 150 } else { 100 };
-                    out[d..d + 4].copy_from_slice(&[v, v, v, 255]);
-                }
+            for x in 0..side {
+                let d = x * 4;
+                let v = if ((x >> 3) ^ (y >> 3)) & 1 != 0 { 150 } else { 100 };
+                out[d..d + 4].copy_from_slice(&[v, v, v, 255]);
             }
             return;
         };
         let (w, h) = (image.width, image.height);
         let step = w as f64 / side as f64;
-        for y in 0..side {
-            for x in 0..side {
-                let d = (y * side + x) * 4;
-                if step > 1.0 {
-                    // Box filter: the mean of the image texels under this one.
-                    let n = (crate::model::js_round(step) as usize).max(1);
-                    let (x0, y0) = ((x as f64 * step).floor() as usize, (y as f64 * step).floor() as usize);
-                    let mut sum = [0u32; 3];
-                    for j in 0..n {
-                        for i in 0..n {
-                            let o = ((y0 + j).min(h - 1) * w + (x0 + i).min(w - 1)) * 4;
-                            for (c, v) in sum.iter_mut().enumerate() {
-                                *v += image.rgba[o + c] as u32;
-                            }
+        for x in 0..side {
+            let d = x * 4;
+            if step > 1.0 {
+                // Box filter: the mean of the image texels under this one.
+                let n = (crate::model::js_round(step) as usize).max(1);
+                let (x0, y0) = ((x as f64 * step).floor() as usize, (y as f64 * step).floor() as usize);
+                let mut sum = [0u32; 3];
+                for j in 0..n {
+                    for i in 0..n {
+                        let o = ((y0 + j).min(h - 1) * w + (x0 + i).min(w - 1)) * 4;
+                        for (c, v) in sum.iter_mut().enumerate() {
+                            *v += image.rgba[o + c] as u32;
                         }
                     }
-                    // A Uint8Array takes the mean's whole part.
-                    for c in 0..3 {
-                        out[d + c] = (sum[c] / (n * n) as u32) as u8;
-                    }
-                } else if smooth && step < 1.0 {
-                    sample_bilinear(image, (x as f64 + 0.5) * step - 0.5, (y as f64 + 0.5) * step - 0.5, out, d);
-                } else {
-                    let o = (((y as f64 * step).floor() as usize).min(h - 1) * w + ((x as f64 * step).floor() as usize).min(w - 1)) * 4;
-                    out[d..d + 3].copy_from_slice(&image.rgba[o..o + 3]);
                 }
-                out[d + 3] = 255;
+                // A Uint8Array takes the mean's whole part.
+                for c in 0..3 {
+                    out[d + c] = (sum[c] / (n * n) as u32) as u8;
+                }
+            } else if smooth && step < 1.0 {
+                sample_bilinear(image, (x as f64 + 0.5) * step - 0.5, (y as f64 + 0.5) * step - 0.5, out, d);
+            } else {
+                let o = (((y as f64 * step).floor() as usize).min(h - 1) * w + ((x as f64 * step).floor() as usize).min(w - 1)) * 4;
+                out[d..d + 3].copy_from_slice(&image.rgba[o..o + 3]);
             }
+            out[d + 3] = 255;
         }
     });
     TileStack { side: side as u32, slots: slots as u32, data }

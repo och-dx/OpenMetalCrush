@@ -16,11 +16,11 @@
 use super::drag_field::{self, DragField, FieldClosed};
 use super::opponents::{Closed, Opponents};
 use super::Screen;
-use crate::bitmap::context::{MenuContext, RaceConfig};
+use crate::bitmap::context::{pod_folder_select, MenuContext, RaceConfig};
 use crate::bitmap::menus::{Nav, Route};
 use crate::bitmap::stage::{frame, BarAction, FrameSpec};
 use crate::bitmap::ui::{colors, Align, ButtonStyle, FontKind, Ui, INFO_SHADOW, SOFT_SHADOW};
-use omc_rules::catalog::CatalogTrack;
+use omc_rules::catalog::{pod_folder, pod_folders, CatalogTrack};
 use omc_rules::extensions::{self as ext, Manifest};
 use omc_rules::menu_data::{race_type_name, track_info_rows, track_preview_bmp, GAME_MODES};
 use omc_rules::settings::WeatherChoice;
@@ -34,6 +34,7 @@ pub struct Races {
     game_mode: String,
     laps: String,
     filter: String,
+    pod_folder: String,
     spectator: bool,
     selected_opponents: Vec<String>,
     /// A drag strip's one computer truck, kept apart from the list for the other tracks.
@@ -85,7 +86,7 @@ impl Races {
             }
         }
         selected.truncate(if spectator { 8 } else { 7 });
-        let mut r = Races { track: String::new(), game_mode, laps: String::new(), filter: String::new(), spectator, selected_opponents: selected, drag_opponents: None, dialog: None, field: None, zoom: None, track_before_extension: None };
+        let mut r = Races { track: String::new(), game_mode, laps: String::new(), filter: String::new(), pod_folder: ctx.data.extra_str("customTrackPodFolder").unwrap_or_default(), spectator, selected_opponents: selected, drag_opponents: None, dialog: None, field: None, zoom: None, track_before_extension: None };
         // A track-locking extension takes its own track; the one chosen before comes back with another mode.
         let track = match (track, ext::extension_by_id(&r.game_mode).filter(|e| e.track_locked)) {
             (Some(t), Some(e)) => {
@@ -283,7 +284,21 @@ impl Screen for Races {
         let art = out.art;
         let mut nav = out.action.map(Nav::Bar).unwrap_or(Nav::Stay);
         let r = |classic: [f32; 4], modern: [f32; 4]| if art { classic } else { modern };
-        let list_r = r([42.0, 141.0, 274.0, 189.0], [42.0, 122.0, 274.0, 208.0]);
+        let list_r = r([42.0, 165.0, 274.0, 165.0], [42.0, 146.0, 274.0, 184.0]);
+        let folder_r = [list_r[0] + 80.0, list_r[1] - 24.0, list_r[2] - 80.0, 22.0];
+        ui.text_in_shadowed(FontKind::Small, [list_r[0], folder_r[1], 78.0, 22.0], &ctx.tr("POD Folder"), colors::WHITE, Align::Left, SOFT_SHADOW);
+        let folders = pod_folders(ctx.tracks_shown().iter().map(|t| t.pod.as_str()));
+        let locked_folder = self.extension().is_some_and(|e| e.track_locked);
+        if pod_folder_select(ui, ctx, "races.podFolder", folder_r, &folders, &mut self.pod_folder, !locked_folder) {
+            ctx.data.set_extra("customTrackPodFolder", Value::String(self.pod_folder.clone()));
+            self.filter.clear();
+            ui.scroll_list_to("races.tracks", 0);
+            let candidate = ctx.tracks_shown().into_iter().find(|t| pod_folder(&t.pod) == self.pod_folder && self.extension().is_none_or(|e| (e.accepts_track)(t))).map(|t| t.file.clone());
+            if !locked_folder {
+                if let Some(file) = candidate { self.choose_track(ctx, &file); }
+            }
+        }
+        let track = self.track(ctx).cloned().unwrap_or(track);
         let mode_label = r([237.0, 349.0, 58.0, 24.0], [150.0, 350.0, 70.0, 24.0]);
         let mode_r = r([300.0, 349.0, 109.0, 24.0], [222.0, 350.0, 94.0, 24.0]);
         let opp_r = r([343.0, 81.0, 132.0, 38.0], [343.0, 84.0, 200.0, 32.0]);
@@ -312,7 +327,7 @@ impl Screen for Races {
         let tracks: Vec<CatalogTrack> = ctx
             .tracks_shown()
             .into_iter()
-            .filter(|t| if locked { t.file == track.file } else { extension.is_none_or(|e| (e.accepts_track)(t)) })
+            .filter(|t| if locked { t.file == track.file } else { pod_folder(&t.pod) == self.pod_folder && extension.is_none_or(|e| (e.accepts_track)(t)) })
             .filter(|t| {
                 let text = format!("{} {} {}", t.name, type_label(ctx, t), t.file).to_lowercase();
                 words.iter().all(|w| text.contains(w))

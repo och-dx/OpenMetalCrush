@@ -173,7 +173,7 @@ mod tests {
         assert_eq!(b.buttons("viewBackward"), [pad::LS]);
         assert_eq!(b.buttons("viewForward"), [pad::BACK]);
         assert_eq!(b.buttons("recenterCamera"), [pad::RS]);
-        assert_eq!(b.buttons("cameraDown"), []);
+        assert!(b.buttons("cameraDown").is_empty());
         let before = vec![false; 17];
         let mut held = before.clone();
         held[pad::LS] = true;

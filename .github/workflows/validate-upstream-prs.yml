@@ -1,0 +1,148 @@
+name: Independent upstream PR validation
+on:
+  push:
+    branches: [ci/validate-upstream-prs]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+jobs:
+  windows:
+    name: Windows / ${{ matrix.id }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - id: main
+            repo: juanputrerasm/OpenMetalCrush
+            sha: ccc7dbf1aecf461456ad8043137d1065ed9d7a72
+          - id: pr-2-keyboard-bindings
+            repo: och-dx/OpenMetalCrush
+            sha: 7e6aa08bcd7b97ec5c6677ae8882273dd81da6ec
+          - id: pr-3-manual-gear-shifting
+            repo: och-dx/OpenMetalCrush
+            sha: 2377133295ab76fd440bebee9d2fa6330907476d
+          - id: pr-4-camera-controls
+            repo: och-dx/OpenMetalCrush
+            sha: 60d6cb6ddd644dee30eab90f20752b0027022457
+          - id: pr-5-gear-indicators
+            repo: och-dx/OpenMetalCrush
+            sha: 890033f408fdc4f1d5ba8afbc6873ee8af21ab21
+          - id: pr-6-cockpit-lighting
+            repo: och-dx/OpenMetalCrush
+            sha: e6836d87fe3b291bc2c77ebc1e61d4a507ab75f9
+          - id: pr-7-vehicle-lighting
+            repo: och-dx/OpenMetalCrush
+            sha: 146749e40aacbc306ff6abca26cb89cc18a09a6a
+          - id: pr-8-mtm-handbrake-physics
+            repo: och-dx/OpenMetalCrush
+            sha: d32631d300b2b183992157fd7203538f38b3c7da
+          - id: pr-9-free-roam
+            repo: och-dx/OpenMetalCrush
+            sha: c24c04bd6d21fa4f3b0a18a5f79b2e00d2874d19
+          - id: pr-10-pod-path-labels
+            repo: och-dx/OpenMetalCrush
+            sha: 595308dd2c78dc86358436b44b524bc668c17ece
+          - id: pr-11-fullscreen-toggle
+            repo: och-dx/OpenMetalCrush
+            sha: c10a2e46fabdd52e0d70b601665c03b1c8d4954d
+          - id: pr-12-windows-build-helper
+            repo: och-dx/OpenMetalCrush
+            sha: 47fe04f7038e6ea08e5c51f5855a0255cb21196b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: OpenMetalCrush
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Verify source and toolchain
+        working-directory: OpenMetalCrush
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ matrix.sha }}
+        run: |
+          $actual = git rev-parse HEAD
+          if ($actual -ne $env:EXPECTED_SHA) { throw "Unexpected commit: $actual" }
+          rustc --version --verbose
+          cargo --version
+          $version = [regex]::Match((rustc --version), 'rustc (\d+\.\d+\.\d+)').Groups[1].Value
+          if ([version]$version -lt [version]'1.95.0') { throw 'Rust 1.95 or newer required' }
+          foreach ($p in @('vendor/openphotex/openphotex/Cargo.toml','vendor/openphotex/openphotex-sim/Cargo.toml')) {
+            if (!(Test-Path $p)) { throw "Missing vendored dependency: $p" }
+          }
+          Get-Content .github/workflows/ci.yml
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: omc-windows-cargo-${{ hashFiles('OpenMetalCrush/Cargo.lock') }}
+          restore-keys: omc-windows-cargo-
+      - name: Build, test and WASM
+        working-directory: OpenMetalCrush
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $logs = Join-Path $env:GITHUB_WORKSPACE 'validation-logs'
+          New-Item -ItemType Directory -Force $logs | Out-Null
+          $flags = @()
+          if (Test-Path Cargo.lock) { $flags += '--locked' }
+          $results = [ordered]@{}
+          cargo build --workspace @flags 2>&1 | Tee-Object (Join-Path $logs 'build.log')
+          $results.build = $LASTEXITCODE
+          cargo test --workspace @flags 2>&1 | Tee-Object (Join-Path $logs 'test.log')
+          $results.test = $LASTEXITCODE
+          cargo build --target wasm32-unknown-unknown -p omc-rules -p mtmnet @flags 2>&1 | Tee-Object (Join-Path $logs 'wasm.log')
+          $results.wasm = $LASTEXITCODE
+          $results | ConvertTo-Json | Set-Content (Join-Path $logs 'results.json')
+          $results | ConvertTo-Json | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          git diff --exit-code
+          $dirty = $LASTEXITCODE
+          if ($dirty -ne 0 -or ($results.Values | Where-Object { $_ -ne 0 })) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.id }}-logs
+          path: validation-logs/
+          if-no-files-found: warn
+          retention-days: 14
+  summary:
+    if: always()
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+      - name: Consolidate results
+        env:
+          EXPECTED: '["main","pr-2-keyboard-bindings","pr-3-manual-gear-shifting","pr-4-camera-controls","pr-5-gear-indicators","pr-6-cockpit-lighting","pr-7-vehicle-lighting","pr-8-mtm-handbrake-physics","pr-9-free-roam","pr-10-pod-path-labels","pr-11-fullscreen-toggle","pr-12-windows-build-helper"]'
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          lines = ['| Source | Build | Test | WASM |', '|---|---|---|---|']
+          for name in json.loads(os.environ['EXPECTED']):
+              p = pathlib.Path('reports') / (name + '-logs') / 'results.json'
+              r = json.loads(p.read_text(encoding='utf-8-sig')) if p.exists() else {}
+              vals = ['PASS' if r.get(k) == 0 else 'FAIL' if k in r else 'NOT RUN' for k in ('build','test','wasm')]
+              lines.append('| ' + ' | '.join([name, *vals]) + ' |')
+          report = '\n'.join(lines) + '\n'
+          pathlib.Path('summary.md').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f: f.write(report)
+          print(report)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validation-summary
+          path: summary.md

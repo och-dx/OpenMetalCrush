@@ -4,8 +4,9 @@
 /// The name shown to the player.
 pub const NAME: &str = "OpenMetalCrush";
 
-/// The version: always that of the OpenMTM2 release this build matches (docs/PARITY.md).
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Our personal Custom Patch version; the upstream engine and Cargo version remain 0.7.5.
+/// This label is intentionally local to custom-patch/2.61, not the public release branch.
+pub const VERSION: &str = "2.61";
 
 /// The watermark, as OpenMTM2 shows "OpenMTM2 v0.7.5" (`src/app/version.js`).
 pub fn watermark() -> String {

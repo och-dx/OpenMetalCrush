@@ -1,0 +1,41 @@
+# Private Custom Patch build. Runs only on our personal branch.
+# Uploads a workflow artifact; it does not create a GitHub Release or tag.
+name: Custom Patch 2.61 - Windows
+
+on:
+  push:
+    branches: ["custom-patch/2.61"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: OpenMetalCrush
+      - uses: actions/checkout@v4
+        with:
+          repository: juanputrerasm/OpenMTM2
+          path: OpenMTM2
+          sparse-checkout: icons
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Package personal Windows build
+        working-directory: OpenMetalCrush
+        env:
+          OMC_PACKAGE_VERSION: "2.61"
+        run: tools/release/package-windows.sh
+      - name: Store ZIP as CI artifact (no public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMetalCrush-CustomPatch-2.61-windows-x64
+          path: OpenMetalCrush/dist/OpenMetalCrush-2.61-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30

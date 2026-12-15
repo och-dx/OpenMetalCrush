@@ -1,0 +1,25 @@
+# Create a source ZIP for personal builds without a release or PR.
+name: Custom Patch 2.61 - Source ZIP
+
+on:
+  push:
+    branches: ["custom-patch/2.61"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package complete tracked source tree
+        run: git archive --format=zip --prefix=OpenMetalCrush-2.61/ HEAD -o OpenMetalCrush-2.61-source.zip
+      - name: Upload source ZIP (not a public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMetalCrush-2.61-source
+          path: OpenMetalCrush-2.61-source.zip
+          if-no-files-found: error
+          retention-days: 30

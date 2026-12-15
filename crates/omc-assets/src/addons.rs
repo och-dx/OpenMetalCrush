@@ -162,7 +162,12 @@ pub fn mount_all(mounts: &Mounts) -> Mounted {
             warnings.push(format!("{} ({}) is mounted already; listed once", a.name, a.path));
             continue;
         }
-        let opened = mount_file_as(path, &a.name, a.game.as_deref().unwrap_or("MTM2"));
+        // The menu's POD folder filter groups tracks and trucks by Mount::name.
+        // POD Manager archives normally have only a bare filename, which would put their
+        // catalogue entries into Game Root. Give them a virtual folder instead; nothing
+        // is moved on disk and POD.INI mounts retain their real relative paths.
+        let catalog_name = format!("POD MANAGER/{}", a.name);
+        let opened = mount_file_as(path, &catalog_name, a.game.as_deref().unwrap_or("MTM2"));
         let mut m = match opened {
             Ok(m) => m,
             Err(e) => {
@@ -186,7 +191,9 @@ pub fn mount_all(mounts: &Mounts) -> Mounted {
             omc_rules::mounts::AddonSource::Folder => format!("{} folder", a.label),
             omc_rules::mounts::AddonSource::Manual => "Added by hand".into(),
         };
-        let info = info_of(&m, a.key.clone(), source, path, true, false);
+        let mut info = info_of(&m, a.key.clone(), source, path, true, false);
+        // Keep the real filename in the POD Manager table, not the virtual folder.
+        info.name = a.name.clone();
         entries.push((m, info));
     }
     let keys: Vec<&str> = entries.iter().map(|(_, i)| i.key.as_str()).collect();
@@ -439,6 +446,59 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), found.files.len());
         assert!(all.warnings.iter().any(|w| w.contains("mounted already")));
+    }
+
+    /// POD Manager mounts are a virtual folder in both the track and truck dropdowns,
+    /// while the archives from the game's POD.INI stay in Game Root.
+    #[test]
+    fn pod_manager_pods_get_a_separate_menu_folder() {
+        use omc_rules::catalog::{pod_folder, pod_folders};
+        use openphotex::pod::{write_pod1, Pod1Entry};
+
+        let root = std::env::temp_dir().join(format!("omc-pod-manager-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let write = |name: &str, stem: &str| {
+            let track = format!("WORLD\\{stem}.SIT");
+            let truck = format!("TRUCK\\{stem}.TRK");
+            let bytes = write_pod1("POD manager filter test", &[
+                Pod1Entry { name: &track, data: b"dummy track", palette_name: None },
+                Pod1Entry { name: &truck, data: b"dummy truck", palette_name: None },
+                Pod1Entry { name: "ART\\SHARED.RAW", data: stem.as_bytes(), palette_name: None },
+            ]).unwrap();
+            std::fs::write(root.join(name), bytes).unwrap();
+        };
+        write("BASE.POD", "BASE");
+        write("ADDED.POD", "ADDED");
+        write("FOLDER.POD", "FOLDER");
+        std::fs::write(root.join("POD.INI"), "1\r\nBASE.POD\r\n").unwrap();
+
+        let mut mounts = Mounts { folder: Some(root.to_string_lossy().into_owned()), ..Default::default() };
+        mounts.add_pods(&[("ADDED.POD".into(), root.join("ADDED.POD").to_string_lossy().into_owned(), Some("MTM2".into()))]);
+        mounts.add_game_folder("Extra", &[("FOLDER.POD".into(), root.join("FOLDER.POD").to_string_lossy().into_owned(), Some("MTM2".into()))]);
+        let mounted = mount_all(&mounts);
+
+        assert_eq!(
+            pod_folders(mounted.pods.all_mounts().map(|m| m.name.as_str())),
+            vec![String::new(), "POD MANAGER".to_string()],
+        );
+        let groups: Vec<_> = mounted.pods.list(&[".SIT", ".TRK"]).into_iter()
+            .map(|hit| (hit.path.clone(), pod_folder(&hit.mount.name)))
+            .collect();
+        assert_eq!(groups.len(), 6);
+        assert_eq!(groups.iter().filter(|(_, folder)| folder.is_empty()).count(), 2);
+        assert_eq!(groups.iter().filter(|(_, folder)| folder == "POD MANAGER").count(), 4);
+
+        // The manager still shows filenames, and the synthetic name still selects
+        // the right archive when the loader prefers the track's or truck's POD.
+        let displayed: Vec<_> = mounted.infos.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(displayed, ["BASE.POD", "ADDED.POD", "FOLDER.POD"]);
+        assert_eq!(mounted.pods.read("ART/SHARED.RAW").unwrap(), Some(b"BASE".to_vec()));
+        assert_eq!(
+            mounted.pods.prefer_mount("POD MANAGER/ADDED.POD").read("ART/SHARED.RAW").unwrap(),
+            Some(b"ADDED".to_vec()),
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

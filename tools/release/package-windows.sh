@@ -19,7 +19,7 @@ export PATH
 TARGET=x86_64-pc-windows-msvc
 NAME=OpenMetalCrush
 PY="$(command -v python3 || command -v python)"
-VERSION="$(cargo metadata --no-deps --format-version 1 | "$PY" -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="openmetalcrush"))')"
+VERSION="${OMC_PACKAGE_VERSION:-$(cargo metadata --no-deps --format-version 1 | "$PY" -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="openmetalcrush"))')}"
 DIST="$ROOT/dist"
 WORK="$ROOT/target/release-package/windows"
 STAGE="$WORK/$NAME-$VERSION-windows-x64"

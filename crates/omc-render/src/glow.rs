@@ -4,9 +4,10 @@
 //! added to the picture. Which lamp is lit, how bright and where it aims are the app's (`omc_rules::truck_lights`); this
 //! only draws them. OMC departs from OpenMTM2's camera-facing lens sprites: a truck's lens is the game's flat bitmap
 //! decal on its body, aimed by the lamp and mirrored for lamps on the body's right (`x > 0`), so it rolls and tips with
-//! the truck (MONSTER_EXE_ANALYSIS.md 11b, `lens_decal`, `decal_axes`). With ray-traced lamp shadows (an OpenMetalCrush
-//! desktop addition, docs/RAY_TRACING.md) a beam is its lamp's light in the air instead (`lamp_shaft`, `lamp_strength`,
-//! lamps.wgsl), and "Truck lamps"' lenses are drawn as that light shows them (`lamp_glare`), as decals on the body too.
+//! the truck (MONSTER_EXE_ANALYSIS.md 11b, `lens_decal`, `decal_axes`). The lens art also contains optical glow, which
+//! must not collapse edge-on: `truck_lens` keeps the central lit glass on the body and draws the surrounding soft light
+//! facing the eye, with complementary weights. With ray-traced lamp shadows, a beam is its lamp's light in the air
+//! (`lamp_shaft`, `lamp_strength`, lamps.wgsl); its glass and glare (`lamp_glare`) use the same split.
 //! The start gantry's glows stay camera-facing.
 
 use crate::scene::Beam;
@@ -116,6 +117,63 @@ pub(crate) fn lens_decal(body: &Mat4, at: Vec3, aim: Vec3, half: f32, strength: 
     let normal = body.transform_vector3(local_aim).normalize_or(Vec3::NEG_Z);
     let centre = body.transform_point3(at) + normal * LENS_LIFT_FT;
     lens_quad(centre, half, body.transform_vector3(r), body.transform_vector3(u), strength, layer, kind)
+}
+
+/// A lens's axes turned with its truck, still facing the camera (`right`, `up` its axes in
+/// the scene), but its up the truck's (`body_up`, scene) as the camera sees it, so it rolls and tips as the truck does
+/// rather than standing upright on the screen as three.js's sprite does; going over to the camera's up as the truck's
+/// comes to point at the eye, where it has no way on the screen.
+fn turned_with(right: Vec3, up: Vec3, body_up: Vec3) -> (Vec3, Vec3) {
+    let (a, b) = (body_up.dot(right), body_up.dot(up));
+    let seen = a.hypot(b);
+    // How much of the truck's up shows on the screen: from a tenth to four tenths the lens goes over to it.
+    let t = ((seen / body_up.length().max(1e-6) - 0.1) / 0.3).clamp(0.0, 1.0);
+    let k = t * t * (3.0 - 2.0 * t);
+    let (a, b) = if seen > 1e-6 { (a / seen * k, b / seen * k + 1.0 - k) } else { (0.0, 1.0) };
+    let n = a.hypot(b);
+    if n < 1e-4 {
+        return (right, up);
+    }
+    let (s, c) = (a / n, b / n);
+    (right * c - up * s, right * s + up * c)
+}
+
+/// The central glass is on the truck, but the soft optical halo must retain its apparent width at grazing angles.
+/// Weight only the centre of the lens art on the body; the rest is a view-facing halo. The shader uses `along` on
+/// lens vertices as a signed core/halo weight (zero for the original unsplit effect). The complementary weights
+/// preserve additive brightness when the layers coincide, rather than doubling the lamp's intensity.
+/// A purely procedural soft glow has no physical glass image and stays entirely view-facing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn truck_lens(body: &Mat4, at: Vec3, aim: Vec3, eye: Vec3, right: Vec3, up: Vec3, radius: f32, half: f32,
+    strength: f32, layer: u32, kind: LensKind, mirror: bool) -> ([GlowVertex; 6], Option<[GlowVertex; 6]>) {
+    let world = body.transform_point3(at);
+    let to_eye = eye - world;
+    let distance = to_eye.length();
+    let toward = to_eye.normalize_or_zero();
+    let normal = body.transform_vector3(aim).normalize_or_zero();
+    let facing = normal.dot(toward);
+    // Fade the physical core away at grazing angles, where the model's own lamp face is still visible. Keep most
+    // of the soft halo even straight on (the bitmap often has a baked-in glow rather than a hard glass outline).
+    let t = ((facing - 0.25) / 0.65).clamp(0.0, 1.0);
+    let core_weight = if matches!(kind, LensKind::Soft(_)) { 0.0 } else { 0.65 * t * t * (3.0 - 2.0 * t) };
+    // A small depth-only pull avoids clipping the halo on the panel. The shift is along the actual viewing ray,
+    // so the screen-space centre cannot drift from its lamp. Shrink by the same fraction to preserve its apparent
+    // size. The analytic traced glare needs the old glass-sized clearance to avoid being cut by its housing.
+    let clearance = radius * 0.5 + if matches!(kind, LensKind::Glare(_)) { half * (2.0 / GLARE_SPAN) } else { 0.0 };
+    let pull = clearance.max(0.0).min(distance * 0.25);
+    let scale = if distance > 1e-6 { 1.0 - pull / distance } else { 1.0 };
+    let (right, up) = turned_with(right, up, body.transform_vector3(Vec3::Y));
+    let mut halo = lens_quad(world + toward * pull, half * scale, right, up, strength, layer, kind);
+    for v in &mut halo {
+        v.along = -core_weight;
+        if mirror { v.uv[0] = 1.0 - v.uv[0]; }
+    }
+    let core = (core_weight > 0.0).then(|| {
+        let mut quad = lens_decal(body, at, aim, half, strength, layer, kind, mirror);
+        for v in &mut quad { v.along = core_weight; }
+        quad
+    });
+    (halo, core)
 }
 
 /// A beam (`beamGeometry`): an open cone of 24 sides from `at` along `dir` (both in the body's scene frame), placed by
@@ -263,7 +321,7 @@ fn lamp_profile(u2: f32) -> f32 {
 /// A lamp's glass and glare (glow.wgsl kind 6), with ray-traced lamp shadows: at the lamp's place on the body `at`
 /// (scene), its glow `glow`, its aim `aim` (scene; none where its beam is not drawn this frame) and the eye `eye`.
 /// Sized by the lens its light leaves by (`lamp_lens`), `GLARE_GLASS` of its glow and stronger as the eye comes into
-/// its light (`GLARE_IN_BEAM`). It is a flat decal at the lamp (`lens_decal`), like every other truck lens.
+/// its light (`GLARE_IN_BEAM`). The lit glass and optical glare are split by `truck_lens`.
 pub(crate) fn lamp_glare(beam: &Beam, at: Vec3, glow: f32, aim: Option<Vec3>, eye: Vec3) -> Glare {
     let (lens, slope) = lamp_lens(beam);
     let toward = eye - at;
@@ -460,4 +518,53 @@ mod tests {
         let toned = lens_decal(&Mat4::IDENTITY, Vec3::ZERO, Vec3::NEG_Z, 1.0, 2.0, 4, LensKind::Toned([1.0, 0.045, 0.02]), false);
         assert!(toned.iter().all(|v| v.kind == 7 && v.layer == 4));
     }
+    #[test]
+    fn truck_lens_halo_stays_round_at_grazing_angles_and_is_anchored_to_the_lamp() {
+        let body = Mat4::from_rotation_translation(Quat::from_rotation_y(0.6), Vec3::new(2.0, 4.0, -8.0));
+        let at = Vec3::new(0.7, 0.2, -2.0);
+        let aim = Vec3::NEG_Z;
+        let world = body.transform_point3(at);
+        let normal = body.transform_vector3(aim);
+        let side = body.transform_vector3(Vec3::X);
+        for kind in [LensKind::Base, LensKind::Bitmap, LensKind::Toned([1.0, 0.0, 0.0]), LensKind::Glare([1.0; 3]), LensKind::Soft([1.0; 3])] {
+            let eye = world + side * 20.0;
+            let right = Vec3::Y.cross(side).normalize();
+            let (halo, core) = truck_lens(&body, at, aim, eye, right, Vec3::Y, 0.8, 1.4, 4.0, 7, kind, false);
+            let a = Vec3::from(halo[0].pos);
+            let b = Vec3::from(halo[1].pos);
+            let c = Vec3::from(halo[2].pos);
+            let midpoint = (a+c)*0.5;
+            assert!(core.is_none(), "grazing core must not create a flat floating stripe");
+            assert!((midpoint-world).cross(side).length() < 1e-5);
+            assert!((b-a).dot(side).abs() < 1e-5 && (c-b).dot(side).abs() < 1e-5);
+            assert!(((b-a).length() - (c-b).length()).abs() < 1e-5);
+            assert!(((b-a).length() / (eye-midpoint).length() - 2.8/20.0).abs() < 1e-5);
+            let front = world + normal * 20.0;
+            let right = Vec3::Y.cross(normal).normalize();
+            let (halo, core) = truck_lens(&body, at, aim, front, right, Vec3::Y, 0.8, 1.4, 4.0, 7, kind, true);
+            if matches!(kind, LensKind::Soft(_)) {
+                assert!(core.is_none());
+                assert_eq!(halo[0].along, 0.0);
+            } else {
+                let core = core.unwrap();
+                assert!((halo[0].along + core[0].along).abs() < 1e-6);
+                assert!((core[0].along - 0.65).abs() < 1e-6);
+                let centre = (Vec3::from(core[0].pos)+Vec3::from(core[2].pos))*0.5;
+                assert!((centre-world-normal*LENS_LIFT_FT).length() < 1e-5);
+                assert_eq!(halo[0].uv[0], 1.0, "mirror the halo's bitmap too");
+            }
+        }
+    }
+
+    #[test]
+    fn lens_halo_is_rebuilt_for_each_camera_including_the_mirror() {
+        let at = Vec3::new(0.8, 3.0, 0.0);
+        let first = at + Vec3::NEG_Z * 10.0;
+        let second = at + Vec3::X * 10.0;
+        let (main, _) = truck_lens(&Mat4::IDENTITY, at, Vec3::NEG_Z, first, Vec3::NEG_X, Vec3::Y, 1.0, 1.0, 1.0, 0, LensKind::Bitmap, false);
+        let (mirror, _) = truck_lens(&Mat4::IDENTITY, at, Vec3::NEG_Z, second, Vec3::NEG_Z, Vec3::Y, 1.0, 1.0, 1.0, 0, LensKind::Bitmap, false);
+        let normal = |q: [GlowVertex; 6]| (Vec3::from(q[1].pos)-Vec3::from(q[0].pos)).cross(Vec3::from(q[2].pos)-Vec3::from(q[0].pos)).normalize();
+        assert!(normal(main).dot(normal(mirror)).abs() < 1e-6);
+    }
+
 }

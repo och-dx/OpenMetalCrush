@@ -31,7 +31,7 @@ struct VertexIn {
     @location(0) position: vec3<f32>,
     // The texture's coordinates, already repeated (a beam's `repeat`).
     @location(1) uv: vec2<f32>,
-    // A beam's share of its length from the lamp (0) to its rim (1).
+    // A beam's share of its length from the lamp (0) to its rim (1), or a lens's signed core/halo weight.
     @location(2) along: f32,
     // A lens's opacity; a beam's intensity.
     @location(3) strength: f32,
@@ -110,6 +110,19 @@ const GLASS_EDGE: vec2<f32> = vec2<f32>(0.4, 0.75);
 const GLARE_SHARE: f32 = 0.2;
 const GLARE_FALL: f32 = 3.0;
 
+// A textured truck lens can contain both glass and diffuse glow. Keep only the central portion in the decal,
+// and put its complement in the view-facing halo. The additive blend uses source alpha, so split alpha rather
+// than the HDR colour (which also avoids doubling brightness on the non-linear output path).
+fn lens_alpha(weight: f32, central: f32) -> f32 {
+    let part = abs(weight) * central;
+    return select(1.0 - part, part, weight > 0.0);
+}
+
+fn bitmap_core(uv: vec2<f32>) -> f32 {
+    let r = length(uv - vec2<f32>(0.5)) * 2.0;
+    return 1.0 - smoothstep(0.25, 0.8, r);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let t = textureSample(art, art_sampler, in.uv, in.layer);
@@ -119,14 +132,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let seen = 1.0;
 #endif
     if in.kind == 0u {
-        return vec4<f32>(srgb(t.rgb) * seen, t.a * in.strength);
+        return vec4<f32>(srgb(t.rgb) * seen, t.a * in.strength * lens_alpha(in.along, bitmap_core(in.uv)));
     }
     if in.kind == 2u || in.kind == 3u {
         // Lit past white so the lens flares it: the glow is in the colour, not the opacity (three.js's `SpriteMaterial`
         // colour), so on the plain screen a lamp saturates to its colour's white rather than its bitmap's shade.
         let rich = rich_seen(in.world, in.clip.xy);
         if in.kind == 3u {
-            return vec4<f32>(srgb(t.rgb * in.strength) * rich, t.a);
+            return vec4<f32>(srgb(t.rgb * in.strength) * rich, t.a * lens_alpha(in.along, bitmap_core(in.uv)));
         }
         // truck-object.js `lensTexture`: a small hot middle in a wide soft glow, worked out here rather than kept.
         let r = length(in.uv - vec2<f32>(0.5)) * 2.0;
@@ -141,7 +154,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             // A lamp without a beam: its bitmap's shape lit in its lamp's colour, not the art's (a tail lamp's red, not
             // the game's pink).
             let shape = max(t.r, max(t.g, t.b));
-            return vec4<f32>(srgb(in.tone * (shape * in.strength)) * rich, t.a);
+            return vec4<f32>(srgb(in.tone * (shape * in.strength)) * rich, t.a * lens_alpha(in.along, bitmap_core(in.uv)));
         }
         // A lamp with a beam: its glass, a disc within the lens its light leaves by, and a glare about it, gone by the
         // quad's edge.
@@ -149,7 +162,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let glass = 1.0 - smoothstep(GLASS_EDGE.x, GLASS_EDGE.y, r);
         let edge = max(1.0 - r / GLARE_SPAN, 0.0);
         let glare = GLARE_SHARE * edge * edge / (1.0 + GLARE_FALL * r * r);
-        return vec4<f32>(srgb(in.tone * (in.strength * (glass + glare))) * rich, 1.0);
+        // The surrounding glare is entirely optical. Only the glass share participates in the physical decal.
+        let central = glass / max(glass + glare, 1e-6);
+        return vec4<f32>(srgb(in.tone * (in.strength * (glass + glare))) * rich, lens_alpha(in.along, central));
     }
     if in.kind == 5u {
         // A Community Patch 3 track light's glow (render/track-lights.js `glowTexture`): (1 - r)^2 round its middle, in
